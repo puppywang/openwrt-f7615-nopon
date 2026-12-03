@@ -1,0 +1,8 @@
+{
+	"admin/status/f7615-accel": {
+		"title": "Hardware acceleration",
+		"order": 75,
+		"action": { "type": "view", "path": "status/f7615-accel" },
+		"depends": { "acl": [ "luci-f7615-accel" ] }
+	}
+}

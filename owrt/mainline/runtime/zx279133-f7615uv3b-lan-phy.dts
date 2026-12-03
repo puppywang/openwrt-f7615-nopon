@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+#include "zx279133-f7615uv3b-mdio.dts"
+
+/* Address 1 on MDIO0 returned 0x001cc849 on the F7615. */
+&mdio0 {
+	f7615_lan_phy: ethernet-phy@1 {
+		max-speed = <2500>;
+	};
+};
+
+&mdio1 {
+	status = "disabled";
+	/delete-node/ ethernet-phy@1;
+};
+
+/* F7615 eth0 is connected to the Uni SerDes and XPCS0. */
+&uni_serdes { status = "okay"; };
+&xpcs0 { status = "okay"; };

@@ -1,0 +1,622 @@
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 64e906a..456907e 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -434,6 +434,9 @@ static int zx279133_smmu0_write(struct zx279133_eth *eth, u32 addr_ind,
+  * to accept CPU-originated frames for a port.
+  */
+ #define F7615_DIRECT_PC 6144
++#define F7615_BRIDGE_PC 6240
++#define F7615_NATIVE_PC 538
++#define F7615_NATIVE_PROLOGUE 27
+ #define ZX279133_MF_ERAM_BASE_BLOCK	17106
+ #define ZX279133_VLAN_ERAM_BASE_BLOCK	12288
+ 
+@@ -1646,7 +1649,7 @@ static int zx279133_se_stat_sdt_write(struct zx279133_eth *eth, u32 sdt_no,
+ }
+ 
+ static int zx279133_se_hash_sdt_create(struct zx279133_eth *eth, u32 sdt_no,
+-				       u32 key_len, u32 tf)
++				       u32 key_len, u32 tf, u8 *assigned_id)
+ {
+ 	static const u32 key_base_tab[4] = { 4, 1, 2, 4 };
+ 	u32 low = tf & 0xff;
+@@ -1702,6 +1705,9 @@ static int zx279133_se_hash_sdt_create(struct zx279133_eth *eth, u32 sdt_no,
+ 	if (ret)
+ 		return ret;
+ 
++	if (assigned_id)
++		*assigned_id = t;
++
+ 	/* hash_multi_index_info_hw_set_default(): zero the HW index info. */
+ 	if (multi)
+ 		return zx279133_se_parser_write(eth, t | 0x8600, &data, 1);
+@@ -1857,7 +1863,7 @@ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
+ 			}
+ 			break;
+ 		case 3:
+-			ret = zx279133_se_hash_sdt_create(eth, sdt_no, a, b);
++			ret = zx279133_se_hash_sdt_create(eth, sdt_no, a, b, NULL);
+ 			if (ret)
+ 				return dev_err_probe(eth->dev, ret,
+ 					"SE hash SDT %#x create failed\n",
+@@ -1885,6 +1891,17 @@ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
+ 		}
+ 	}
+ 
++	/* Allocate only after the native hash tables have received their IDs.
++	 * Like SDT9 this uses 8-byte keys and a 64-bit response. Only the
++	 * Linux bridge owns ageing here; the two tables have distinct IDs.
++	 */
++	if (eth->port->direct) {
++		ret = zx279133_se_hash_sdt_create(eth, ZX279133_F7615_BRIDGE_SDT,
++						 8, 0x44, &eth->bridge_hash_id);
++		if (ret)
++			return dev_err_probe(eth->dev, ret, "bridge hash SDT setup failed\n");
++	}
++
+ 	ret = zx279133_se_fast_multi_prepare(eth);
+ 	if (ret)
+ 		return dev_err_probe(eth->dev, ret,
+@@ -2128,6 +2145,99 @@ static const u64 f7615_direct_dispatch[] = {
+ 	0x01080c0c00050520ULL, /* br #10 */
+ };
+ 
++/* Change only the physical SPA entry point. Check the old and new values
++ * so another ingress profile cannot be mistaken for this driver's own.
++ * The caller serializes admission with host-table updates.
++ */
++int zx279133_bridge_ingress_set(struct zx279133_eth *eth, u16 port, bool enable)
++{
++	u32 value, next, check;
++	u32 pc = enable ? F7615_BRIDGE_PC : F7615_DIRECT_PC;
++	int ret;
++
++	mutex_lock(&eth->np_ind_lock);
++	ret = __zx279133_spa_indirect_read(eth, port, 0, &value);
++	if (ret)
++		goto out;
++	next = (value & ~GENMASK(14, 1)) | (pc << 1);
++	if (next == value)
++		goto out;
++	if (!(value & BIT(0)) ||
++	    FIELD_GET(GENMASK(14, 1), value) != (enable ? F7615_DIRECT_PC : F7615_BRIDGE_PC)) {
++		ret = -ESTALE;
++		goto out;
++	}
++	ret = __zx279133_spa_indirect_write(eth, port, 0, next);
++	if (!ret)
++		ret = __zx279133_spa_indirect_read(eth, port, 0, &check);
++	if (!ret && check != next)
++		ret = -EIO;
++out:
++	mutex_unlock(&eth->np_ind_lock);
++	return ret;
++}
++
++/* Both addresses must match the Linux bridge table. Routed host entries
++ * in SDT9 have an independent lifetime and cannot authorize switching.
++ * Register assignments and the native Ethernet egress at PC 887 belong
++ * to the CRC-checked F7615 firmware.
++ */
++#define F7615_BRIDGE_LOOKUP \
++	(0x0018000000800004ULL | ((u64)ZX279133_F7615_BRIDGE_SDT << 29))
++
++static const u64 f7615_bridge_tail[] = {
++	0x050180a400000527ULL, /* 6267 mov r6[7:0], r20[23:16] */
++	0x0000000000000000ULL, /* 6268 nop */
++	0x0700c00008180521ULL, /* 6269 ld r3[15:0], h1+12 (EtherType) */
++	0x0000000000000000ULL, /* 6270 nop */
++	0x0290c4180200200fULL, /* 6271 b.eq r3[15:0], ETH_P_IP, source lookup */
++	0x0290c01821b007afULL, /* 6272 b.ne r3[15:0], ETH_P_IPV6, routed dispatch */
++	0x0150000000000521ULL, /* 6273 kmovi key[0..1], 0 (Linux host table) */
++	0x07502000080c0525ULL, /* 6274 kld key[2..7], h1+6 */
++	F7615_BRIDGE_LOOKUP,    /* 6275 lkup.hash s1, #200 */
++	0x01080c428c004be0ULL, /* 6276 [r36.31] br routed dispatch */
++	0x0690c07024b004a5ULL, /* 6277 b.ne r14[5:0], r36[27:22], routed dispatch */
++	0x0150000000000521ULL, /* 6278 kmovi key[0..1], 0 (Linux host table) */
++	0x0750200008000525ULL, /* 6279 kld key[2..7], h1+0 */
++	F7615_BRIDGE_LOOKUP,    /* 6280 lkup.hash s1, #200 */
++	0x01080c450c004be0ULL, /* 6281 [r36.31] br routed dispatch */
++	0x01080c458c004ba0ULL, /* 6282 [r36.29] br routed dispatch */
++	0x0503c12580000525ULL, /* 6283 mov r15[5:0], r36[27:22] */
++	0x0000000000000000ULL, /* 6284 nop */
++	0x0298c07800001845ULL, /* 6285 b.lt r15[5:0], 0x2, routed dispatch */
++	0x0298c078000010a5ULL, /* 6286 b.gt r15[5:0], 0x5, routed dispatch */
++	0x0690c0780e0000a5ULL, /* 6287 b.eq r15[5:0], r14[5:0], routed dispatch */
++	0x0102840000000520ULL, /* 6288 movi r10[2], 0x0 */
++	0x001420000000000fULL, /* 6289 clr r16[31:16] */
++	0x0015c0000000001fULL, /* 6290 clr r23 */
++	0x01080c4a01bb8520ULL, /* 6291 br 887 */
++};
++
++static int f7615_bridge_program(struct zx279133_eth *eth,
++				const struct firmware *fw)
++{
++	u64 words[4];
++	unsigned int i, j;
++	int ret;
++
++	BUILD_BUG_ON((F7615_NATIVE_PROLOGUE + ARRAY_SIZE(f7615_bridge_tail)) % 4);
++	BUILD_BUG_ON(F7615_DIRECT_PC + ARRAY_SIZE(f7615_direct_dispatch) > F7615_BRIDGE_PC);
++	for (i = 0; i < F7615_NATIVE_PROLOGUE + ARRAY_SIZE(f7615_bridge_tail); i += 4) {
++		for (j = 0; j < 4; j++) {
++			unsigned int n = i + j;
++
++			if (n < F7615_NATIVE_PROLOGUE)
++				words[j] = get_unaligned_be64(fw->data + 16 + 8 * (F7615_NATIVE_PC + n));
++			else
++				words[j] = f7615_bridge_tail[n - F7615_NATIVE_PROLOGUE];
++		}
++		ret = zx279133_ppu_hash_write(eth, F7615_BRIDGE_PC + i, words);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
+ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ {
+ 	const struct firmware *fw;
+@@ -2211,6 +2321,9 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ 			if (ret)
+ 				goto out_gate;
+ 		}
++		ret = f7615_bridge_program(eth, fw);
++		if (ret)
++			goto out_gate;
+ 	}
+ 
+ 	if (hash) {
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index 35c1ed3..fd20434 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -10,6 +10,7 @@
+ #include <linux/ipv6.h>
+ #include <linux/jiffies.h>
+ #include <linux/moduleparam.h>
++#include <linux/netfilter.h>
+ #include <linux/rhashtable.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+@@ -29,9 +30,12 @@
+ 
+ #include "zx279133.h"
+ 
+-/* Opt in to direct-board flow installation during qualification. Clearing
+- * this stops new entries; tear down the flowtable to remove existing ones.
+- */
++/* Permit direct UNI switching on an eligible, VLAN-unaware bridge. */
++static bool bridge_unicast_enable = true;
++module_param(bridge_unicast_enable, bool, 0600);
++MODULE_PARM_DESC(bridge_unicast_enable, "Admit known unicast in a flat F7615 LAN bridge");
++
++/* Clearing this stops new routed entries. Existing flows retire normally. */
+ static bool direct_flow_enable;
+ module_param(direct_flow_enable, bool, 0600);
+ MODULE_PARM_DESC(direct_flow_enable, "Allow new direct-port hardware flow entries");
+@@ -107,6 +111,8 @@ struct zx279133_flow_host {
+ 	unsigned int users;
+ 	bool learned;
+ 	bool in_hw;
++	bool bridge_member;
++	u8 bridge_block, bridge_cell, bridge_addr;
+ };
+ 
+ struct zx279133_flow_entry {
+@@ -157,6 +163,10 @@ struct zx279133_flow_offload {
+ 	struct list_head block_cb_list;
+ 	struct list_head hosts;
+ 	struct workqueue_struct *fdb_wq;
++	struct delayed_work bridge_work;
++	struct notifier_block bridge_nb;
++	u32 bridge_mask;
++	bool bridge_fault;
+ 	struct notifier_block switchdev_nb;
+ 	struct notifier_block netdev_nb;
+ 	bool notifiers_registered;
+@@ -418,6 +428,8 @@ static int zx279133_zcam_write(struct zx279133_flow_offload *offload,
+ 	cmd = zaddr | (zblock >> 1) << 12 | (zblock & 1) << 11 |
+ 		zcell << 8 | ((BIT(words / 4) - 1) & 0xf) << 16;
+ 	writel(cmd, eth->pps_base + ZX279133_SE_ALG_WR_CMD);
++	ret = readl_poll_timeout_atomic(eth->pps_base + ZX279133_SE_ALG_WR_DONE,
++					status, status & BIT(0), 1, 1000);
+ 
+ out_restore_clock:
+ 	if (agclk & ZX279133_SE_HASH_AGCLK)
+@@ -436,6 +448,81 @@ static void zx279133_host_entry_build(u32 *w, const u8 *mac, u16 port)
+ 	w[3] = mac[0] | ZX279133_HOST_FLAGS;
+ }
+ 
++/* Gate the whole domain on topology or hardware failure. FDB events
++ * only change the individual MAC in the independent bridge table.
++ */
++static int f7615_bridge_gate(struct zx279133_flow_offload *o, u32 mask)
++{
++	u32 changed = o->bridge_mask ^ mask;
++	unsigned int port;
++	int ret, error = 0;
++
++	for (port = 2; port <= 5; port++) {
++		if (!(changed & BIT(port)))
++			continue;
++		ret = zx279133_bridge_ingress_set(o->eth, port, mask & BIT(port));
++		if (ret) {
++			o->bridge_fault = true;
++			dev_err_ratelimited(o->eth->dev, "bridge ingress port %u failed (%d)\n", port, ret);
++			/* Include a potentially committed write in the rollback. */
++			o->bridge_mask |= BIT(port);
++			error = ret;
++			if (mask)
++				break;
++			continue;
++		}
++		o->bridge_mask ^= BIT(port);
++	}
++	return error;
++}
++
++/* The normal host row can remain pinned by a routed connection after
++ * Linux ages out its FDB entry. Keep a separately allocated ZCAM row
++ * for each MAC currently eligible for bridging. A collision miss just
++ * leaves that address on the ordinary forwarding path.
++ */
++static void f7615_bridge_row(struct zx279133_flow_offload *o,
++			     struct zx279133_flow_host *h, bool add, bool hardware)
++{
++	u8 key[ZX279133_FAST_KEY_SIZE] = {};
++	u32 w[4] = {};
++	u8 id = o->eth->bridge_hash_id;
++	int i, ret;
++
++	if (h->bridge_member == add)
++		return;
++	if (add) {
++		for (i = 0; i < ETH_ALEN; i++)
++			key[i] = h->mac[ETH_ALEN - 1 - i];
++		ret = zx279133_zcam_alloc(o, key, id, &h->bridge_block,
++					  &h->bridge_cell, &h->bridge_addr);
++		if (ret)
++			return;
++		/* Non-ageing SDT: the first response word starts immediately
++		 * after the eight key bytes. Place the port in response bits
++		 * 27:22; byte 0 of the response occupies physical w1[23:16].
++		 * Native SDT9 instead reserves 18 leading bits for ageing.
++		 */
++		zx279133_host_entry_build(w, h->mac, 0);
++		w[1] |= (u32)h->port << 14;
++		w[3] |= (u32)id << 24;
++	}
++
++	if (hardware && zx279133_zcam_write(o, h->bridge_block, h->bridge_cell,
++					    h->bridge_addr, w, ARRAY_SIZE(w))) {
++		/* The result is uncertain. Stop bridge lookups before any slot
++		 * can be reused; the normal routed path uses a different ID.
++		 */
++		o->bridge_fault = true;
++		f7615_bridge_gate(o, 0);
++		dev_err_ratelimited(o->eth->dev, "bridge MAC %pM update failed\n", h->mac);
++	}
++	if (!add)
++		clear_bit(zx279133_zcam_slot(h->bridge_block, h->bridge_cell,
++					     h->bridge_addr), o->zcam_used);
++	h->bridge_member = add;
++}
++
+ static int zx279133_host_hw_program(struct zx279133_flow_offload *offload,
+ 				    struct zx279133_flow_host *host)
+ {
+@@ -446,6 +533,7 @@ static int zx279133_host_hw_program(struct zx279133_flow_offload *offload,
+ 	if (!READ_ONCE(offload->eth->hardware_prepared))
+ 		return 0;
+ 
++	f7615_bridge_row(offload, host, false, true);
+ 	if (!host->in_hw) {
+ 		/* The hash input is the selector, then the key: MAC LSB first, VID. */
+ 		for (i = 0; i < ETH_ALEN; i++)
+@@ -522,12 +610,14 @@ static void zx279133_host_free(struct zx279133_flow_offload *offload,
+ {
+ 	u32 w[4] = {};
+ 
++	f7615_bridge_row(offload, host, false, clear_hardware);
+ 	if (host->in_hw) {
+ 		if (clear_hardware &&
+ 		    zx279133_zcam_write(offload, host->zblock, host->zcell,
+-					host->zaddr, w, ARRAY_SIZE(w)))
++					host->zaddr, w, ARRAY_SIZE(w))) {
+ 			dev_warn(offload->eth->dev, "failed to clear host %pM\n",
+ 				 host->mac);
++		}
+ 		clear_bit(zx279133_zcam_slot(host->zblock, host->zcell,
+ 					     host->zaddr),
+ 			  offload->zcam_used);
+@@ -555,15 +645,17 @@ static void zx279133_host_learn_set(struct zx279133_flow_offload *offload,
+ }
+ 
+ static void zx279133_host_learn_del(struct zx279133_flow_offload *offload,
+-				    const u8 *mac)
++				    const u8 *mac, u16 port)
+ {
+ 	struct zx279133_flow_host *host, *next;
+ 
+ 	mutex_lock(&offload->eth->datapath_lock);
+ 	mutex_lock(&offload->lock);
+ 	list_for_each_entry_safe(host, next, &offload->hosts, node) {
+-		if (!ether_addr_equal(host->mac, mac))
++		if (!ether_addr_equal(host->mac, mac) || host->port != port)
+ 			continue;
++		f7615_bridge_row(offload, host, false,
++				 READ_ONCE(offload->eth->hardware_prepared));
+ 		host->learned = false;
+ 		if (!host->users)
+ 			zx279133_host_free(offload, host,
+@@ -585,7 +677,7 @@ int zx279133_offload_router_mac_set(struct zx279133_eth *eth, const u8 *mac,
+ 	if (!offload)
+ 		return 0;
+ 	if (!add) {
+-		zx279133_host_learn_del(offload, mac);
++		zx279133_host_learn_del(offload, mac, ZX279133_ROUTER_PPU_PORT);
+ 		return 0;
+ 	}
+ 	mutex_lock(&eth->datapath_lock);
+@@ -1673,6 +1765,10 @@ zx279133_flow_entries_clear(struct zx279133_flow_offload *offload,
+ 	unsigned long index;
+ 
+ 	mutex_lock(&offload->lock);
++	if (clear_hardware)
++		f7615_bridge_gate(offload, 0);
++	else
++		offload->bridge_mask = 0;
+ 	xa_for_each(&offload->flows, index, entry) {
+ 		if (entry->refused) {
+ 			zx279133_flow_entry_unindex(offload, entry);
+@@ -1690,6 +1786,7 @@ zx279133_flow_entries_clear(struct zx279133_flow_offload *offload,
+ 		kfree(entry);
+ 	}
+ 	list_for_each_entry_safe(host, next, &offload->hosts, node) {
++		f7615_bridge_row(offload, host, false, clear_hardware);
+ 		if (host->learned) {
+ 			host->users = 0;
+ 			if (!clear_hardware)
+@@ -1894,6 +1991,138 @@ static const struct attribute_group zx279133_wan_ports_group = {
+ 	.attrs = zx279133_wan_ports_attrs,
+ };
+ 
++/* Linux owns learning and ageing. An expired entry is withdrawn; the next
++ * frame takes the ordinary bridge path and can be learned again. Never
++ * refresh software FDB lifetimes on the basis of a programmed row alone.
++ */
++static bool f7615_bridge_port_policy(struct net_device *dev)
++{
++#ifdef CONFIG_NETFILTER_INGRESS
++	const struct nf_hook_entries *entries;
++	bool policy = false;
++
++	rcu_read_lock();
++	entries = rcu_dereference(dev->nf_hooks_ingress);
++	if (entries) {
++		struct nf_hook_ops **ops = nf_hook_entries_get_hook_ops(entries);
++
++		for (int i = 0; i < entries->num_hook_entries; i++)
++			if (READ_ONCE(ops[i])->hook_ops_type != NF_HOOK_OP_NFT_FT) {
++				policy = true;
++				break;
++			}
++	}
++	rcu_read_unlock();
++	if (policy)
++		return true;
++#endif
++#ifdef CONFIG_NETFILTER_EGRESS
++	if (rcu_access_pointer(dev->nf_hooks_egress))
++		return true;
++#endif
++#ifdef CONFIG_NET_XGRESS
++	if (rcu_access_pointer(dev->tcx_ingress) || rcu_access_pointer(dev->tcx_egress))
++		return true;
++#endif
++	return dev_xdp_prog_count(dev) != 0;
++}
++
++static u32 f7615_bridge_members(struct zx279133_flow_offload *o, struct net_device *br)
++{
++	struct net_device *dev;
++	struct list_head *iter;
++	u32 ports = 0;
++	u16 port;
++
++	if (!READ_ONCE(bridge_unicast_enable) || !br || !netif_is_bridge_master(br) ||
++	    f7615_bridge_port_policy(br) || !netif_running(br) || br_vlan_enabled(br) ||
++	    br_mst_enabled(br) || !br_get_ageing_time(br) || br->mtu != ETH_DATA_LEN ||
++	    READ_ONCE(o->eth->lan_wan_vports))
++		return 0;
++#ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
++	for (int i = 0; i < ARRAY_SIZE(dev_net(br)->nf.hooks_bridge); i++)
++		if (rcu_access_pointer(dev_net(br)->nf.hooks_bridge[i]))
++			return 0;
++#endif
++	netdev_for_each_lower_dev(br, dev, iter) {
++		port = zx279133_direct_port_of(o->eth, dev);
++		if (port < 2 || port > 5 || dev->mtu != br->mtu || f7615_bridge_port_policy(dev))
++			return 0;
++		if (br_port_flag_is_set(dev, BR_ISOLATED | BR_PORT_LOCKED | BR_HAIRPIN_MODE |
++					BR_VLAN_TUNNEL | BR_NEIGH_SUPPRESS | BR_PROXYARP |
++					BR_PORT_MAB | BR_MRP_AWARE | BR_PROXYARP_WIFI | BR_NEIGH_VLAN_SUPPRESS) ||
++		    !br_port_flag_is_set(dev, BR_LEARNING))
++			return 0;
++		if (netif_running(dev) && netif_carrier_ok(dev) &&
++		    br_port_get_stp_state(dev) == BR_STATE_FORWARDING)
++			ports |= BIT(port);
++	}
++	return hweight32(ports) >= 2 ? ports : 0;
++}
++
++static void f7615_bridge_sync(struct work_struct *work)
++{
++	struct zx279133_flow_offload *o = container_of(to_delayed_work(work),
++						struct zx279133_flow_offload, bridge_work);
++	struct zx279133_eth *eth = o->eth;
++	struct zx279133_flow_host *h;
++	struct net_device *br, *dev;
++	u32 mask;
++	bool eligible;
++
++	if (!rtnl_trylock())
++		goto again;
++	br = netdev_master_upper_dev_get(eth->ndev);
++	mask = f7615_bridge_members(o, br);
++	mutex_lock(&eth->datapath_lock);
++	mutex_lock(&o->lock);
++	if (eth->hardware_prepared) {
++		list_for_each_entry(h, &o->hosts, node) {
++			eligible = false;
++			if (!o->bridge_fault && h->in_hw && h->learned &&
++			    h->port >= 2 && h->port <= 5 && (mask & BIT(h->port)) &&
++			    !ether_addr_equal(h->mac, br->dev_addr)) {
++				dev = br_fdb_find_port(br, h->mac, 0);
++				eligible = dev && zx279133_direct_port_of(eth, dev) == h->port &&
++					   !ether_addr_equal(h->mac, dev->dev_addr);
++			}
++			f7615_bridge_row(o, h, eligible, true);
++		}
++		if (f7615_bridge_gate(o, !o->bridge_fault ? mask : 0))
++			f7615_bridge_gate(o, 0);
++	}
++	mutex_unlock(&o->lock);
++	mutex_unlock(&eth->datapath_lock);
++	rtnl_unlock();
++again:
++	queue_delayed_work(o->fdb_wq, &o->bridge_work, HZ);
++}
++
++/* Called under RTNL for blocking switchdev and topology events. Withdraw
++ * the old domain before returning. The worker observes the committed state.
++ */
++static void f7615_bridge_withdraw(struct zx279133_flow_offload *o)
++{
++	mutex_lock(&o->eth->datapath_lock);
++	mutex_lock(&o->lock);
++	if (o->eth->hardware_prepared)
++		f7615_bridge_gate(o, 0);
++	mutex_unlock(&o->lock);
++	mutex_unlock(&o->eth->datapath_lock);
++}
++
++static int f7615_bridge_event(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	struct zx279133_flow_offload *o = container_of(nb, struct zx279133_flow_offload, bridge_nb);
++	struct net_device *dev = switchdev_notifier_info_to_dev(ptr);
++
++	if ((event == SWITCHDEV_PORT_ATTR_SET || event == SWITCHDEV_PORT_OBJ_ADD ||
++	     event == SWITCHDEV_PORT_OBJ_DEL) && (zx279133_direct_port_of(o->eth, dev) ||
++	     netif_is_bridge_master(dev)))
++		f7615_bridge_withdraw(o);
++	return NOTIFY_DONE;
++}
++
+ static void zx279133_fdb_work_fn(struct work_struct *work)
+ {
+ 	struct zx279133_fdb_work *fw = container_of(work, struct zx279133_fdb_work,
+@@ -1902,7 +2131,7 @@ static void zx279133_fdb_work_fn(struct work_struct *work)
+ 	if (fw->add)
+ 		zx279133_host_learn_set(fw->offload, fw->mac, fw->port);
+ 	else
+-		zx279133_host_learn_del(fw->offload, fw->mac);
++		zx279133_host_learn_del(fw->offload, fw->mac, fw->port);
+ 	kfree(fw);
+ }
+ 
+@@ -1952,7 +2181,8 @@ static int zx279133_offload_switchdev_event(struct notifier_block *nb,
+ 				   fdb->is_local ? ZX279133_ROUTER_PPU_PORT : port,
+ 				   true);
+ 	else
+-		zx279133_fdb_queue(offload, fdb->addr, port, false);
++		zx279133_fdb_queue(offload, fdb->addr,
++				   fdb->is_local ? ZX279133_ROUTER_PPU_PORT : port, false);
+ 
+ 	return NOTIFY_DONE;
+ }
+@@ -1992,6 +2222,10 @@ static int zx279133_offload_netdev_event(struct notifier_block *nb,
+ 		return NOTIFY_DONE;
+ 
+ 	port = zx279133_direct_port_of(eth, dev);
++	if ((port || netif_is_bridge_master(dev)) &&
++	    (event == NETDEV_PRECHANGEUPPER || event == NETDEV_GOING_DOWN ||
++	     event == NETDEV_PRE_CHANGEADDR || event == NETDEV_PRECHANGEMTU))
++		f7615_bridge_withdraw(offload);
+ 	if (port) {
+ 		switch (event) {
+ 		case NETDEV_UP:
+@@ -2038,11 +2272,13 @@ static void zx279133_flow_offload_cleanup(void *data)
+ 	struct zx279133_flow_host *host, *next;
+ 
+ 	if (offload->notifiers_registered) {
++		unregister_switchdev_blocking_notifier(&offload->bridge_nb);
+ 		unregister_netdevice_notifier(&offload->netdev_nb);
+ 		unregister_switchdev_notifier(&offload->switchdev_nb);
+ 		offload->notifiers_registered = false;
+ 	}
+ 	if (offload->fdb_wq) {
++		cancel_delayed_work_sync(&offload->bridge_work);
+ 		destroy_workqueue(offload->fdb_wq);
+ 		offload->fdb_wq = NULL;
+ 	}
+@@ -2089,10 +2325,14 @@ static int zx279133_flows_show(struct seq_file *s, void *unused)
+ 				   entry->stat, packets, bytes);
+ 		seq_putc(s, '\n');
+ 	}
++	seq_printf(s, "bridge_ingress_mask=0x%x bridge_fault=%u bridge_sdt=%u hash_id=%u\n",
++		   offload->bridge_mask, offload->bridge_fault,
++		   ZX279133_F7615_BRIDGE_SDT, offload->eth->bridge_hash_id);
+ 	list_for_each_entry(host, &offload->hosts, node)
+-		seq_printf(s, "host %pM port %u zcam %u/%u/%u flows %u\n",
++		seq_printf(s, "host %pM port %u zcam %u/%u/%u flows %u bridge_port %u\n",
+ 			   host->mac, host->port, host->zblock, host->zcell,
+-			   host->zaddr, host->users);
++			   host->zaddr, host->users,
++			   host->bridge_member && offload->bridge_mask ? host->port : 0);
+ 	mutex_unlock(&offload->lock);
+ 
+ 	return 0;
+@@ -2171,6 +2411,18 @@ int zx279133_flow_offload_init(struct zx279133_eth *eth)
+ 			rhashtable_destroy(&offload->key_flows);
+ 			return ret;
+ 		}
++		offload->bridge_nb.notifier_call = f7615_bridge_event;
++		ret = register_switchdev_blocking_notifier(&offload->bridge_nb);
++		if (ret) {
++			unregister_netdevice_notifier(&offload->netdev_nb);
++			unregister_switchdev_notifier(&offload->switchdev_nb);
++			destroy_workqueue(offload->fdb_wq);
++			rhashtable_destroy(&offload->reply_flows);
++			rhashtable_destroy(&offload->key_flows);
++			return ret;
++		}
++		INIT_DELAYED_WORK(&offload->bridge_work, f7615_bridge_sync);
++		queue_delayed_work(offload->fdb_wq, &offload->bridge_work, HZ);
+ 		offload->notifiers_registered = true;
+ 	}
+ 	eth->flow_offload = offload;
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index 30cc496..cdb67f3 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -714,6 +714,7 @@ struct zx279133_eth {
+ 	u32 se_hash_alg_bulk_saved;
+ 	u32 se_hash_alg_depth_saved[2];
+ 	u32 se_hash_id_map[4];
++	u8 bridge_hash_id;
+ 	u32 se_multi_idx_map;
+ 	u32 smct_saved[18];
+ 	u32 sdet_saved[2];
+@@ -981,6 +982,9 @@ void zx279133_xmac_stats_start(struct zx279133_eth *eth);
+ bool zx279133_xmac_stats_stop(struct zx279133_eth *eth);
+ void zx279133_xmac_stats_work(struct work_struct *work);
+ 
++#define ZX279133_F7615_BRIDGE_SDT	200
++
++int zx279133_bridge_ingress_set(struct zx279133_eth *eth, u16 port, bool enable);
+ int zx279133_hardware_prepare(struct zx279133_eth *eth);
+ void zx279133_hardware_unprepare(struct zx279133_eth *eth);
+ void zx279133_shutdown(struct zx279133_eth *eth);

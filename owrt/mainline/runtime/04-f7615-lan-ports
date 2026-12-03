@@ -1,0 +1,10 @@
+#!/bin/sh
+
+. /lib/functions/system.sh
+. /lib/functions/uci-defaults.sh
+
+[ "$(board_name)" = 'zte,f7615uv3b' ] || exit 0
+
+board_config_update
+ucidef_set_interface_lan "eth0 lan1 lan2 lan3"
+board_config_flush

@@ -1,0 +1,55 @@
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -9,6 +9,7 @@
+ #include <linux/io.h>
+ #include <linux/ip.h>
+ #include <linux/netdevice.h>
++#include <linux/of_mdio.h>
+ #include <linux/phy.h>
+ #include <linux/phylink.h>
+ #include <linux/pm_runtime.h>
+@@ -159,6 +160,34 @@
+ 	zx279133_idm_rx_release(eth);
+ }
+ 
++static int zx279133_connect_phy(struct zx279133_eth *eth)
++{
++	struct device_node *np = eth->dev->of_node;
++	struct device_node *phy_np;
++	struct phy_device *phydev;
++	int ret;
++
++	if (!eth->port->direct)
++		return phylink_of_phy_connect(eth->phylink, np, 0);
++
++	/* UNI4 wires the RTL8226B to one dual-rate SerDes. The initial
++	 * DT interface alone would restrict the PHY to 2500BASE-X.
++	 * Supply both host modes before the PHY driver's config_init().
++	 */
++	phy_np = of_parse_phandle(np, "phy-handle", 0);
++	phydev = of_phy_find_device(phy_np);
++	of_node_put(phy_np);
++	if (!phydev)
++		return -ENODEV;
++
++	phy_interface_copy(phydev->host_interfaces,
++			   eth->phylink_config.supported_interfaces);
++	ret = phylink_connect_phy(eth->phylink, phydev);
++	put_device(&phydev->mdio.dev);
++
++	return ret;
++}
++
+ static int zx279133_open(struct net_device *ndev)
+ {
+ 	struct zx279133_eth *eth = netdev_priv(ndev);
+@@ -191,7 +220,7 @@
+ 			goto err_hardware_unprepare;
+ 	}
+ 
+-	ret = phylink_of_phy_connect(eth->phylink, ndev->dev.parent->of_node, 0);
++	ret = zx279133_connect_phy(eth);
+ 	if (ret)
+ 		goto err_idm_abort;
+ 

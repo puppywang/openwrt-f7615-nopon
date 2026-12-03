@@ -1,0 +1,33 @@
+# OpenWrt preinit sources this before 80_mount_root.
+f7615_mount_overlay() {
+	local entry ubi mtd base=/overlay/openwrt-f7615-25-v1
+	for entry in /sys/class/ubi/ubi[0-9]*; do
+		[ -r "$entry/mtd_num" ] || continue
+		read -r mtd < "$entry/mtd_num" || continue
+		[ "$(cat "/sys/class/mtd/mtd$mtd/name")" = plugin_data ] || continue
+		ubi=${entry##*/}
+		break
+	done
+	[ -n "$ubi" ] || return 1
+	mount -t ubifs -o noatime "$ubi:plugin_ubifs" /overlay || return 1
+	if [ ! -L "$base" ] && [ ! -L "$base/upper" ] && [ ! -L "$base/work" ] &&
+		mkdir -p "$base/upper" "$base/work" &&
+		chmod 0700 "$base" "$base/work" && chmod 0755 "$base/upper" &&
+		mount -t overlay -o "noatime,lowerdir=/,upperdir=$base/upper,workdir=$base/work" overlayfs /mnt; then
+		pivot /mnt /rom && return 0
+		mount -o move /mnt/proc /proc 2>/dev/null || true
+		umount /mnt
+	fi
+	umount /overlay
+	return 1
+}
+
+mount_root() {
+	if [ "$1" = start ] && [ "$FAILSAFE" != true ]; then
+		f7615_mount_overlay && return 0
+		echo 'F7615: using RAM overlay; persistent volume unavailable' > /dev/kmsg
+		ramoverlay
+		return $?
+	fi
+	/sbin/mount_root "$@"
+}

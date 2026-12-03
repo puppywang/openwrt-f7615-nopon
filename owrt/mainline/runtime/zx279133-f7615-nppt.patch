@@ -1,0 +1,404 @@
+diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
+index c0a8c40a0..00895a572 100644
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -377,7 +377,7 @@ static bool zx279133_idm_rx_preserve_dsa_vlan(struct vlan_ethhdr *vhdr)
+ 
+ 	tci = ntohs(vhdr->h_vlan_TCI);
+ 	ingress_vid = tci & VLAN_VID_MASK;
+-	if (vid_is_dsa_8021q(ingress_vid))
++	if (IS_REACHABLE(CONFIG_NET_DSA) && vid_is_dsa_8021q(ingress_vid))
+ 		return true;
+ 
+ 	/* Preserve customer VLANs. Normalize only the old private VID format. */
+@@ -773,10 +773,11 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
+ 			 * parsed descriptor fields, that split remains stable when CPU8
+ 			 * strips the LAN transport VLAN before PPU.
+ 			 */
+-			if (queue < ZX279133_LAN_RX_QUEUE_COUNT)
++			if (lan_source && !eth->port->direct &&
++			    queue < ZX279133_LAN_RX_QUEUE_COUNT)
+ 				len += zx279133_idm_rx_restore_lan_l2(
+ 					skb, le32_to_cpu(READ_ONCE(desc->metadata[0])));
+-			if (lan_source && !lan_dsa_active) {
++			if (!eth->port->direct && lan_source && !lan_dsa_active) {
+ 				if (eth->lan_ndev)
+ 					zx279133_stats_rx_dropped(eth, eth->lan_ndev);
+ 				dev_kfree_skb_any(skb);
+diff --git a/drivers/net/ethernet/zte/zx279133-mac.c b/drivers/net/ethernet/zte/zx279133-mac.c
+index b373539b0..00c553721 100644
+--- a/drivers/net/ethernet/zte/zx279133-mac.c
++++ b/drivers/net/ethernet/zte/zx279133-mac.c
+@@ -28,7 +28,7 @@ zx279133_mac_select_pcs(struct phylink_config *config,
+ 
+ void zx279133_xmac_set_enabled(struct zx279133_eth *eth, bool enabled)
+ {
+-	void __iomem *xmac = eth->base + ZX279133_XMAC1_BASE;
++	void __iomem *xmac = eth->base + eth->port->base;
+ 	u32 value;
+ 
+ 	value = readl(xmac + ZX279133_XMAC_RX_CTRL);
+@@ -410,7 +410,7 @@ static u32 zx279133_xmac_speed_code(int speed)
+ static void zx279133_xmac_program(struct zx279133_eth *eth, u32 speed_code,
+ 				  int duplex)
+ {
+-	void __iomem *xmac = eth->base + ZX279133_XMAC1_BASE;
++	void __iomem *xmac = eth->base + eth->port->base;
+ 	u32 value;
+ 
+ 	writel(0x00010000, xmac + ZX279133_XMAC_TX_CTRL);
+@@ -444,7 +444,7 @@ static void zx279133_xmac_program(struct zx279133_eth *eth, u32 speed_code,
+ static void zx279133_xmac_set_pause(struct zx279133_eth *eth,
+ 				    bool tx_pause, bool rx_pause)
+ {
+-	void __iomem *xmac = eth->base + ZX279133_XMAC1_BASE;
++	void __iomem *xmac = eth->base + eth->port->base;
+ 	u32 flow;
+ 
+ 	flow = readl(xmac + ZX279133_XMAC_FLOW_CTRL);
+@@ -475,10 +475,10 @@ static void zx279133_xmac_reset(struct zx279133_eth *eth)
+ 	counting = zx279133_xmac_stats_stop(eth);
+ 	/* smac_reset(): preserve the shared reset word and pulse XMAC1 only. */
+ 	value = readl(reset);
+-	writel(value & ~ZX279133_XMAC_RESET_MASK, reset);
++	writel(value & ~eth->port->reset_mask, reset);
+ 	/* Vendor smac_reset(): __const_udelay(1718000) ~= 1.718 ms. */
+ 	usleep_range(1718, 1818);
+-	writel(value | ZX279133_XMAC_RESET_MASK, reset);
++	writel(value | eth->port->reset_mask, reset);
+ 	if (counting)
+ 		zx279133_xmac_stats_start(eth);
+ }
+@@ -490,7 +490,7 @@ static int zx279133_xmac_2500basex_init(struct zx279133_eth *eth)
+ 
+ 	/* xmac_init_by_work_mode(4): reset/configure, then publish SOPC. */
+ 	zx279133_xmac_set_enabled(eth, false);
+-	writel(0, eth->base + ZX279133_XMAC1_SOPC_SEND_ENABLE);
++	writel(0, eth->base + eth->port->sopc_send);
+ 
+ 	ret = zx279133_xpcs_init(eth);
+ 	if (ret)
+@@ -505,10 +505,10 @@ static int zx279133_xmac_2500basex_init(struct zx279133_eth *eth)
+ 
+ 	zx279133_xmac_program(eth, 6, DUPLEX_FULL);
+ 	value = readl(eth->base + 0x343f0);
+-	writel(value & ~ZX279133_XMAC1_SOPC_DUPLEX_MASK,
++	writel(value & ~eth->port->duplex_mask,
+ 	       eth->base + 0x343f0);
+ 	usleep_range(4295, 4395);
+-	writel(1, eth->base + ZX279133_XMAC1_SOPC_SEND_ENABLE);
++	writel(1, eth->base + eth->port->sopc_send);
+ 	zx279133_xmac_set_enabled(eth, true);
+ 
+ 	return 0;
+@@ -527,7 +527,7 @@ static int zx279133_xmac_sgmii_init(struct zx279133_eth *eth, int speed,
+ 
+ 	/* xmac_init_by_work_mode(3): reset/configure, then publish SOPC enable. */
+ 	zx279133_xmac_set_enabled(eth, false);
+-	writel(0, eth->base + ZX279133_XMAC1_SOPC_SEND_ENABLE);
++	writel(0, eth->base + eth->port->sopc_send);
+ 	zx279133_xmac_reset(eth);
+ 
+ 	ret = zx279133_xpcs_sgmii_quirk(eth);
+@@ -542,20 +542,20 @@ static int zx279133_xmac_sgmii_init(struct zx279133_eth *eth, int speed,
+ 
+ 	value = readl(eth->base + 0x343f0);
+ 	if (duplex == DUPLEX_HALF)
+-		writel(value | ZX279133_XMAC1_SOPC_DUPLEX_MASK,
++		writel(value | eth->port->duplex_mask,
+ 		       eth->base + 0x343f0);
+ 	else
+-		writel(value & ~ZX279133_XMAC1_SOPC_DUPLEX_MASK,
++		writel(value & ~eth->port->duplex_mask,
+ 		       eth->base + 0x343f0);
+ 	/* Vendor xmac_init_by_work_mode(): __const_udelay(4295000). */
+ 	usleep_range(4295, 4395);
+-	writel(1, eth->base + ZX279133_XMAC1_SOPC_SEND_ENABLE);
++	writel(1, eth->base + eth->port->sopc_send);
+ 	zx279133_xmac_set_enabled(eth, true);
+ 	/* Re-apply after XMAC/SOPC; C45 AN bits are otherwise lost. */
+ 	ret = zx279133_xpcs_apply_sgmii_vend2(eth, duplex);
+ 	if (ret) {
+ 		zx279133_xmac_set_enabled(eth, false);
+-		writel(0, eth->base + ZX279133_XMAC1_SOPC_SEND_ENABLE);
++		writel(0, eth->base + eth->port->sopc_send);
+ 		return ret;
+ 	}
+ 
+@@ -635,7 +635,7 @@ static void zx279133_mac_link_up(struct phylink_config *config,
+ 
+ 	zx279133_xmac_set_pause(eth, tx_pause, rx_pause);
+ 
+-	if (zx279133_wan_port_bringup(eth))
++	if (!eth->port->direct && zx279133_wan_port_bringup(eth))
+ 		dev_err(eth->dev, "WAN port bring-up failed\n");
+ 
+ out_unlock:
+@@ -650,12 +650,12 @@ static void zx279133_mac_disable_tx_lpi(struct phylink_config *config)
+ 
+ 	/* XMAC1 programming recovered from factory xmac_eee_conf(1, enable). */
+ 	mutex_lock(&eth->xmac_lock);
+-	val = readl(eth->base + ZX279133_XMAC1_EEE_CTRL);
++	val = readl(eth->base + eth->port->base + 0x0340);
+ 	writel(val & ~ZX279133_XMAC_EEE_ENABLE_MASK,
+-	       eth->base + ZX279133_XMAC1_EEE_CTRL);
+-	writel(readl(eth->base + ZX279133_XMAC1_EEE_TIMER) &
++	       eth->base + eth->port->base + 0x0340);
++	writel(readl(eth->base + eth->port->base + 0x0350) &
+ 	       ~ZX279133_XMAC_EEE_TIMER_ENABLE,
+-	       eth->base + ZX279133_XMAC1_EEE_TIMER);
++	       eth->base + eth->port->base + 0x0350);
+ 	mutex_unlock(&eth->xmac_lock);
+ }
+ 
+@@ -670,12 +670,12 @@ static int zx279133_mac_enable_tx_lpi(struct phylink_config *config, u32 timer,
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&eth->xmac_lock);
+-	val = readl(eth->base + ZX279133_XMAC1_EEE_CTRL);
++	val = readl(eth->base + eth->port->base + 0x0340);
+ 	writel(val | ZX279133_XMAC_EEE_ENABLE_MASK,
+-	       eth->base + ZX279133_XMAC1_EEE_CTRL);
++	       eth->base + eth->port->base + 0x0340);
+ 	writel(FIELD_PREP(ZX279133_XMAC_EEE_TIMER_MASK, timer) |
+ 	       ZX279133_XMAC_EEE_TIMER_ENABLE,
+-	       eth->base + ZX279133_XMAC1_EEE_TIMER);
++	       eth->base + eth->port->base + 0x0350);
+ 	mutex_unlock(&eth->xmac_lock);
+ 	return 0;
+ }
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index c3be8db3f..f0370c91b 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -21,6 +21,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/ethtool.h>
+ #include <linux/of.h>
++#include <linux/of_device.h>
+ #include <linux/of_net.h>
+ #include <linux/of_platform.h>
+ #include <linux/of_reserved_mem.h>
+@@ -241,6 +242,26 @@ static void zx279133_xmac_stats_work_cancel(void *data)
+ 	cancel_delayed_work_sync(&eth->xmac_stats_work);
+ }
+ 
++static const struct zx279133_mac_port zx279133_sr1010_port = {
++	.base = ZX279133_XMAC1_BASE,
++	.sopc_ready = ZX279133_XMAC1_SOPC_READY,
++	.sopc_send = ZX279133_XMAC1_SOPC_SEND_ENABLE,
++	.duplex_mask = ZX279133_XMAC1_SOPC_DUPLEX_MASK,
++	.reset_mask = ZX279133_XMAC_RESET_MASK,
++	.tx_port = zx279133_tx_port,
++};
++
++/* F7615 uni4 is the direct copper port on XMAC0 / SMAC5. */
++static const struct zx279133_mac_port zx279133_f7615_port = {
++	.base = ZX279133_XMAC0_BASE,
++	.sopc_ready = 0x342a4,
++	.sopc_send = 0x342c0,
++	.duplex_mask = BIT(4),
++	.reset_mask = BIT(10),
++	.tx_port = ZX279133_LAN_TX_PORT,
++	.direct = true,
++};
++
+ static int zx279133_eth_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -268,6 +289,9 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	ndev->watchdog_timeo = HZ;
+ 	eth = netdev_priv(ndev);
+ 	eth->dev = dev;
++	eth->port = of_device_get_match_data(dev);
++	if (!eth->port)
++		return -EINVAL;
+ 	eth->ndev = ndev;
+ 	ndev->tstats = devm_netdev_alloc_pcpu_stats(dev,
+ 						    struct pcpu_sw_netstats);
+@@ -546,6 +570,15 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 	ndev->xdp_features = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT |
+ 			     NETDEV_XDP_ACT_NDO_XMIT |
+ 			     NETDEV_XDP_ACT_XSK_ZEROCOPY;
++	if (eth->port->direct) {
++		netdev_features_t untested = NETIF_F_HW_TC | NETIF_F_RXHASH |
++					     NETIF_F_RXCSUM | NETIF_F_HW_CSUM;
++
++		ndev->features &= ~untested;
++		ndev->hw_features &= ~untested;
++		ndev->vlan_features &= ~untested;
++		ndev->xdp_features = 0;
++	}
+ 	ndev->min_mtu = ETH_MIN_MTU;
+ 	ndev->max_mtu = ZX279133_MAX_MTU;
+ 	ret = of_get_ethdev_address(dev->of_node, ndev);
+@@ -700,7 +733,8 @@ static void zx279133_eth_shutdown(struct platform_device *pdev)
+ }
+ 
+ static const struct of_device_id zx279133_eth_of_match[] = {
+-	{ .compatible = "zte,zx279133-nppt" },
++	{ .compatible = "zte,f7615uv3b-nppt", .data = &zx279133_f7615_port },
++	{ .compatible = "zte,zx279133-nppt", .data = &zx279133_sr1010_port },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, zx279133_eth_of_match);
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index 36d10480c..31a5aed5e 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -364,7 +364,7 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
+ 		zx279133_stats_tx_dropped(eth, ndev);
+ 		return NETDEV_TX_OK;
+ 	}
+-	tx_port = ndev != hw_ndev ? ZX279133_LAN_TX_PORT : zx279133_tx_port;
++	tx_port = ndev != hw_ndev ? ZX279133_LAN_TX_PORT : eth->port->tx_port;
+ 
+ 	dma = dma_map_single(eth->dev, skb->data, skb->len, DMA_TO_DEVICE);
+ 	if (dma_mapping_error(eth->dev, dma))
+@@ -506,7 +506,7 @@ int zx279133_xdp_enqueue(struct zx279133_eth *eth, struct xdp_frame *xdpf)
+ 					 (zx279133_tx_selector & 0xff) << 24 |
+ 					 (zx279133_tx_word4_bit23 ? BIT(23) : 0));
+ 	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL |
+-					       (zx279133_tx_port & 0xff) << 16);
++					       (eth->port->tx_port & 0xff) << 16);
+ 	desc->metadata[4] = cpu_to_le32(zx279133_tx_pon_control);
+ 	slot->xdpf = xdpf;
+ 	slot->ndev = eth->ndev;
+@@ -571,7 +571,7 @@ int zx279133_xsk_rx_enqueue(struct zx279133_eth *eth, struct xdp_buff *xdp)
+ 					 (zx279133_tx_selector & 0xff) << 24 |
+ 					 (zx279133_tx_word4_bit23 ? BIT(23) : 0));
+ 	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL |
+-					       (zx279133_tx_port & 0xff) << 16);
++					       (eth->port->tx_port & 0xff) << 16);
+ 	desc->metadata[4] = cpu_to_le32(zx279133_tx_pon_control);
+ 	slot->xsk_rx = xdp;
+ 	slot->ndev = eth->ndev;
+@@ -642,7 +642,7 @@ void zx279133_xsk_tx(struct zx279133_eth *eth)
+ 				    (zx279133_tx_word4_bit23 ? BIT(23) : 0));
+ 		desc->metadata[0] =
+ 			cpu_to_le32(ZX279133_IDM_TX_CONTROL |
+-				    (zx279133_tx_port & 0xff) << 16);
++				    (eth->port->tx_port & 0xff) << 16);
+ 		desc->metadata[4] = cpu_to_le32(zx279133_tx_pon_control);
+ 		slot->ndev = eth->ndev;
+ 		slot->dma = dma;
+@@ -983,7 +983,7 @@ static const u32 zx279133_xmac_stat_regs[ZX279133_XMAC_STATS] = {
+ 
+ static u32 zx279133_xmac_stat_read(struct zx279133_eth *eth, unsigned int i)
+ {
+-	return readl(eth->base + ZX279133_XMAC1_BASE +
++	return readl(eth->base + eth->port->base +
+ 		     zx279133_xmac_stat_regs[i]);
+ }
+ 
+@@ -1326,15 +1326,15 @@ static void zx279133_get_ethtool_stats(struct net_device *ndev,
+ 	data[ZX279133_STAT_TX_DROPPED] = sw_stats.tx_dropped;
+ 	data[ZX279133_STAT_RX_LENGTH] = sw_stats.rx_length_errors;
+ 	data[ZX279133_STAT_XMAC_TX_FRAMES] =
+-		zx279133_hw_stat(eth, ZX279133_XMAC1_BASE +
++		zx279133_hw_stat(eth, eth->port->base +
+ 				 ZX279133_XMAC_STAT_TX_FRAMES);
+ 	data[ZX279133_STAT_XMAC_TX_GOOD] =
+-		zx279133_hw_stat(eth, ZX279133_XMAC1_BASE +
++		zx279133_hw_stat(eth, eth->port->base +
+ 				 ZX279133_XMAC_STAT_TX_GOOD);
+ 	data[ZX279133_STAT_SOPC_READY] =
+-		zx279133_hw_stat(eth, ZX279133_XMAC1_SOPC_READY);
++		zx279133_hw_stat(eth, eth->port->sopc_ready);
+ 	data[ZX279133_STAT_SOPC_SEND] =
+-		zx279133_hw_stat(eth, ZX279133_XMAC1_SOPC_SEND_ENABLE);
++		zx279133_hw_stat(eth, eth->port->sopc_send);
+ 	data[ZX279133_STAT_NPPT_XMAC_ERR] =
+ 		zx279133_hw_stat(eth, ZX279133_NPPT_XMAC_ERR);
+ 	data[ZX279133_STAT_SMCT_DONE] =
+@@ -1731,7 +1731,11 @@ static void zx279133_set_rx_mode(struct net_device *ndev)
+ static int zx279133_setup_tc(struct net_device *ndev,
+ 			    enum tc_setup_type type, void *type_data)
+ {
+-	return zx279133_flow_offload_setup_tc(netdev_priv(ndev), ndev, type,
++	struct zx279133_eth *eth = netdev_priv(ndev);
++
++	if (eth->port->direct)
++		return -EOPNOTSUPP;
++	return zx279133_flow_offload_setup_tc(eth, ndev, type,
+ 					     type_data);
+ }
+ 
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index f2151bb2b..7c2f35b13 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -29,6 +29,10 @@ void zx279133_route_set(struct zx279133_eth *eth, bool enabled)
+ {
+ 	u32 value;
+ 
++	/* The direct UNI port is independent of the optical/XMAC1 mux. */
++	if (eth->port->direct)
++		return;
++
+ 	value = readl(eth->base + ZX279133_ROUTE_CLK);
+ 	writel(enabled ? value | ZX279133_ROUTE_CLK_EN :
+ 			 value & ~ZX279133_ROUTE_CLK_EN,
+@@ -828,6 +832,9 @@ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 
++	if (eth->port->direct)
++		return 0;
++
+ 	for (vid = ZX279133_LAN_TRANSPORT_VID_MIN;
+ 	     vid <= ZX279133_LAN_TRANSPORT_VID_MAX; vid++) {
+ 		ret = zx279133_smmu0_write(eth,
+@@ -1248,11 +1255,16 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 	u32 reg;
+ 	int ret;
+ 
+-	/* Table valid, start PC 10, flow number 1, as on the factory system. */
++	/*
++	 * PC 10 consumes the external switch's four-byte transport tag.
++	 * F7615 has a directly attached PHY, so run the native Ethernet
++	 * program (PC 538, flow 0) from its board-specific PPU image.
++	 */
+ 	ret = zx279133_spa_indirect_read(eth, 5, 0, &reg);
+ 	if (ret)
+ 		return ret;
+-	reg = (reg & ~GENMASK(23, 0)) | 0x8015;
++	reg &= ~GENMASK(23, 0);
++	reg |= eth->port->direct ? (538 << 1) | BIT(0) : 0x8015;
+ 	ret = zx279133_spa_indirect_write(eth, 5, 0, reg);
+ 	if (ret)
+ 		return ret;
+@@ -1999,7 +2011,9 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ 
+ 	WRITE_ONCE(eth->rx_hash_active, false);
+ 	WRITE_ONCE(eth->rx_hash_ipv6_active, false);
+-	ret = request_firmware(&fw, "zte/zx279133/mcode_intel.bin", eth->dev);
++	ret = request_firmware(&fw, eth->port->direct ?
++			       "zte/zx279133/mcode_mtk.bin" :
++			       "zte/zx279133/mcode_intel.bin", eth->dev);
+ 	if (ret)
+ 		return dev_err_probe(eth->dev, ret,
+ 				     "failed to load PPU microcode\n");
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index 1ad943a4f..5597056b6 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -625,7 +625,18 @@ enum {
+ 	ZX279133_XMAC_STATS,
+ };
+ 
++struct zx279133_mac_port {
++	u32 base;
++	u32 sopc_ready;
++	u32 sopc_send;
++	u32 duplex_mask;
++	u32 reset_mask;
++	u8 tx_port;
++	bool direct;
++};
++
+ struct zx279133_eth {
++	const struct zx279133_mac_port *port;
+ 	struct device *dev;
+ 	struct net_device *ndev;
+ 	struct net_device *lan_ndev;

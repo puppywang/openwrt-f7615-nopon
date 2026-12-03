@@ -1,0 +1,87 @@
+'use strict';
+
+import { open, readfile } from 'fs';
+import { cursor } from 'uci';
+
+const gate = '/sys/module/zx279133/parameters/direct_flow_enable';
+const debug = '/sys/kernel/debug/zx279133-';
+
+function admission() {
+	let value = trim(readfile(gate) ?? '');
+	return value == 'Y' ? true : value == 'N' ? false : null;
+}
+
+function firewallEnabled() {
+	let uci = cursor();
+	return uci.get('firewall', '@defaults[0]', 'flow_offloading') == '1' &&
+	       uci.get('firewall', '@defaults[0]', 'flow_offloading_hw') == '1';
+}
+
+function status() {
+	let woe = {};
+	let text = readfile(debug + 'woe');
+	let fields = [ 'attached', 'rx_active', 'sta_bound', 'ba_active', 'rx_poll_ticks',
+	               'tx_free', 'rls_bufs', 'rls_misses', 'origin_oom', 'unknown_dma' ];
+	for (let word in split(text ?? '', /\s+/)) {
+		let pair = split(word, '=');
+		if (index(fields, pair[0]) >= 0 && match(pair[1] ?? '', /^\d+$/))
+			woe[pair[0]] = int(pair[1]);
+	}
+	return { admission: admission(), firewall: firewallEnabled(), woe };
+}
+
+function flowStats() {
+	let fd = open(debug + 'flows', 'r');
+	if (!fd)
+		return { error: 'Unable to read the PPE flow table.' };
+
+	let totals = {
+		up: { entries: 0, packets: 0, bytes: 0 },
+		down: { entries: 0, packets: 0, bytes: 0 }
+	};
+	let uncounted = 0, line;
+	while ((line = fd.read('line')) != null && length(line)) {
+		let flow = match(line, /^[0-9a-fA-F]+\s+(up|down)\s+/);
+		if (!flow)
+			continue;
+		let group = totals[flow[1]];
+		group.entries++;
+		let counters = match(line, /\bpackets (\d+) bytes (\d+)\b/);
+		if (counters) {
+			group.packets += int(counters[1]);
+			group.bytes += int(counters[2]);
+		}
+		else {
+			uncounted++;
+		}
+	}
+	fd.close();
+	return { totals, uncounted };
+}
+
+function setAdmission(request) {
+	let enabled = request.args.enabled;
+	if (type(enabled) != 'bool')
+		return { error: 'Specify whether new flows may be offloaded.' };
+	if (enabled && !firewallEnabled())
+		return { error: 'Enable hardware flow offloading in the firewall first.' };
+	let current = admission();
+	if (current == null)
+		return { error: 'The driver does not provide a switch for new flows.' };
+	if (current != enabled) {
+		let fd = open(gate, 'w');
+		if (!fd)
+			return { error: 'Unable to open the switch for new flows.' };
+		fd.write(enabled ? 'Y\n' : 'N\n');
+		fd.close();
+		if (admission() != enabled)
+			return { error: 'The driver did not apply the requested setting.' };
+	}
+	return { admission: enabled };
+}
+
+return { 'f7615.accel': {
+	status: { call: status },
+	flows: { call: flowStats },
+	setAdmission: { args: { enabled: true }, call: setAdmission }
+} };

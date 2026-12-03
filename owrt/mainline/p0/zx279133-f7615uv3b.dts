@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/dts-v1/;
+#include "zx279133.dtsi"
+
+/ {
+	model = "ZTE ZXHN F7615U V3b";
+	compatible = "zte,f7615uv3b", "zte,zx279133";
+
+	aliases {
+		serial0 = &uart0;
+		watchdog0 = &watchdog0;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	cpus {
+		cpu@0 {
+			/delete-property/ cpu-supply;
+			/delete-property/ operating-points-v2;
+		};
+		cpu@1 {
+			/delete-property/ cpu-supply;
+			/delete-property/ operating-points-v2;
+		};
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0 0x80000000 0 0x20000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* Factory boot log: BBX at 0x98700000, IDM through Wi-Fi above it. */
+		buffer@98700000 {
+			reg = <0 0x98700000 0 0x07900000>;
+			no-map;
+		};
+	};
+};
+
+/* Keep the bootloader's clock and voltage for the first serial boot. */
+&pwm { status = "disabled"; };
+/delete-node/ &cpu_regulator;
+/delete-node/ &cpu_opp_table;
+&uart0 { status = "okay"; };
+
+&spifc {
+	status = "okay";
+
+	flash@0 {
+		spi-rx-bus-width = <1>;
+		spi-tx-bus-width = <1>;
+		/delete-node/ partitions;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/* Physical partitions only. Stock whole-flash/rootfs views overlap. */
+			partition@0       { label = "u-boot";         reg = <0x0000000 0x0300000>; read-only; };
+			partition@300000  { label = "others";         reg = <0x0300000 0x0200000>; read-only; };
+			partition@500000  { label = "parameter tags"; reg = <0x0500000 0x0200000>; read-only; };
+			partition@700000  { label = "wlan";           reg = <0x0700000 0x0200000>; read-only; };
+			partition@900000  { label = "usercfg";        reg = <0x0900000 0x0800000>; read-only; };
+			partition@1100000 { label = "preplugin";      reg = <0x1100000 0x0600000>; read-only; };
+#ifdef F7615_DUAL_BOOT
+			/* Inside old kernel1, immediately after the eraseblock containing its SquashFS. */
+			partition@2140000 { label = "openwrt-root";   reg = <0x2140000 0x0500000>; read-only; };
+#else
+			partition@1700000 { label = "kernel1";        reg = <0x1700000 0x3000000>; read-only; };
+#endif
+			partition@4700000 { label = "kernel2";        reg = <0x4700000 0x3000000>; read-only; };
+			partition@7700000 { label = "framework";      reg = <0x7700000 0x1000000>; read-only; };
+			partition@8700000 { label = "framework1";     reg = <0x8700000 0x1000000>; read-only; };
+			f7615_plugin_data: partition@9700000 { label = "plugin_data";    reg = <0x9700000 0x6800000>; read-only; };
+		};
+	};
+};

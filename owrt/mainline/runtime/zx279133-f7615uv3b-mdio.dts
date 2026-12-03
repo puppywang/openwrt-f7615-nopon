@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+#include "zx279133-f7615uv3b-pcie.dts"
+
+/* The factory port table identifies address 1. Probe the two board buses
+ * independently until the bus carrying the RTL8226B has been measured. */
+&mdio0 {
+	status = "okay";
+	ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <1>;
+	};
+};
+
+&mdio1 {
+	status = "okay";
+	ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <1>;
+	};
+};

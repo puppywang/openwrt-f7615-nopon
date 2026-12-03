@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+#include "../p0/zx279133-f7615uv3b.dts"
+
+/ {
+	soc {
+		usb3@15008000 {
+			compatible = "zte,zx279133-xhci";
+			reg = <0 0x15008000 0 0x4000>;
+			interrupts = <GIC_SPI 63 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&topcrm ZX279133_TOPCRM_CLK_USB_ACLK>,
+				 <&topcrm ZX279133_TOPCRM_CLK_USB_PCLK>,
+				 <&topcrm ZX279133_TOPCRM_CLK_USB_CCI_ACLK>;
+			clock-names = "core", "reg", "cci";
+			dma-coherent;
+		};
+	};
+};
+
+&usb3 { status = "okay"; };

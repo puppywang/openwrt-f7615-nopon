@@ -1,0 +1,125 @@
+msgid ""
+msgstr ""
+"Language: zh_Hans\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Unavailable"
+msgstr "暂无数据"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Disabled"
+msgstr "已禁用"
+
+msgid "Refresh engine status"
+msgstr "刷新引擎状态"
+
+msgid "Engine status"
+msgstr "引擎状态"
+
+msgid "Current value"
+msgstr "当前值"
+
+msgid "Hardware flow offloading in firewall settings"
+msgstr "防火墙设置中的硬件流量分载"
+
+msgid "PPE admission of new connections"
+msgstr "PPE 接管新连接"
+
+msgid "WOE wireless chip attachment"
+msgstr "WOE 与无线芯片的连接"
+
+msgid "Station binding / receive queue / Block Ack reordering"
+msgstr "无线站点绑定 / 接收队列 / Block Ack 重排"
+
+msgid "Receive write-pointer polling interval (ticks)"
+msgstr "接收写指针轮询间隔（时钟节拍）"
+
+msgid "Completed wireless transmissions (tokens)"
+msgstr "已完成的无线发送（令牌数）"
+
+msgid "Reclaimed buffers"
+msgstr "已回收的缓冲区"
+
+msgid "Reclaim misses / allocation failures / unknown DMA addresses"
+msgstr "回收未命中 / 内存分配失败 / 未知 DMA 地址"
+
+msgid "Pause offloading new connections"
+msgstr "暂停接管新连接"
+
+msgid "Resume offloading new connections"
+msgstr "恢复接管新连接"
+
+msgid "LAN → Wi-Fi"
+msgstr "有线 → 无线"
+
+msgid "Wi-Fi → LAN"
+msgstr "无线 → 有线"
+
+msgid "Direction"
+msgstr "方向"
+
+msgid "Flow entries"
+msgstr "流表项数"
+
+msgid "Matched packets"
+msgstr "命中包数"
+
+msgid "Matched bytes"
+msgstr "命中字节数"
+
+msgid "Read flow table snapshot"
+msgstr "读取流表快照"
+
+msgid "Hardware acceleration"
+msgstr "硬件加速"
+
+msgid "PPE hardware flow table"
+msgstr "PPE 硬件流表"
+
+msgid "The snapshot counts flows currently in the table by direction. Totals may decrease as flows expire."
+msgstr "快照按方向汇总当前流表中的连接。连接老化后，合计值可能下降。"
+
+msgid "Offloading new connections"
+msgstr "新连接接管"
+
+msgid "Existing hardware flows continue forwarding until they expire. When the uplink reconnects, the firewall settings take effect again."
+msgstr "暂停后，已有硬件流继续转发至到期。上联重新连接时，此开关按防火墙配置恢复。"
+
+msgid "Open firewall settings"
+msgstr "打开防火墙设置"
+
+#, c-format
+msgid "Status read at %s"
+msgstr "状态读取时间：%s"
+
+#, c-format
+msgid "Snapshot taken at %s"
+msgstr "快照时间：%s"
+
+#, c-format
+msgid "Entries without counters: %s"
+msgstr "缺少计数的流表项：%s"
+
+msgid "Inspect F7615 PPE and WOE, and control admission of new hardware flows"
+msgstr "查看 F7615 的 PPE 和 WOE 状态，控制新连接的硬件接管"
+
+msgid "Unable to read the PPE flow table."
+msgstr "无法读取 PPE 流表"
+
+msgid "Specify whether new flows may be offloaded."
+msgstr "需要指定是否允许新流"
+
+msgid "Enable hardware flow offloading in the firewall first."
+msgstr "请先在防火墙启用硬件流量分载"
+
+msgid "The driver does not provide a switch for new flows."
+msgstr "当前驱动未提供新流开关"
+
+msgid "Unable to open the switch for new flows."
+msgstr "无法打开新流开关"
+
+msgid "The driver did not apply the requested setting."
+msgstr "开关写入后读回不一致"

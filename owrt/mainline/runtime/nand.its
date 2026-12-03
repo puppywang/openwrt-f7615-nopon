@@ -1,0 +1,29 @@
+/dts-v1/;
+/ {
+	description = "F7615U V3b OpenWrt 25.12.6 NAND kernel";
+	#address-cells = <1>;
+	images {
+		kernel {
+			data = /incbin/("Image.gz");
+			type = "kernel";
+			arch = "arm64";
+			os = "linux";
+			compression = "gzip";
+			load = <0x80200000>;
+			entry = <0x80200000>;
+			hash-1 { algo = "crc32"; };
+		};
+		fdt {
+			data = /incbin/("f7615.dtb");
+			type = "flat_dt";
+			arch = "arm64";
+			compression = "none";
+			load = <0x82000000>;
+			hash-1 { algo = "crc32"; };
+		};
+	};
+	configurations {
+		default = "f7615-nand";
+		f7615-nand { kernel = "kernel"; fdt = "fdt"; };
+	};
+};

@@ -1,0 +1,7 @@
+{
+	"luci-f7615-accel": {
+		"description": "Inspect F7615 PPE and WOE, and control admission of new hardware flows",
+		"read": { "ubus": { "f7615.accel": [ "status", "flows" ] } },
+		"write": { "ubus": { "f7615.accel": [ "setAdmission" ] } }
+	}
+}

@@ -1,0 +1,4548 @@
+diff --git a/drivers/net/ethernet/zte/Makefile b/drivers/net/ethernet/zte/Makefile
+index e16cd13843c553d203bc7f67b50c6d82694c8387..7c5569adf86825ee0f50aba862e7d95170deb84c 100644
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -3,7 +3,7 @@
+ obj-$(CONFIG_ZTE_ZX279133_ETH) += zx279133.o
+ zx279133-y := zx279133-main.o zx279133-tm.o zx279133-np.o zx279133-idm.o \
+ 	       zx279133-mac.o zx279133-netdev.o zx279133-offload.o \
+-	       zx279133-ptp.o zx279133-f7615-smac.o
++	       zx279133-ptp.o zx279133-f7615-smac.o zx279133-woe.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+ obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
+diff --git a/drivers/net/ethernet/zte/zx279133-f7615-smac.c b/drivers/net/ethernet/zte/zx279133-f7615-smac.c
+index 84c6509a7f2f29aea7453a260b7b5f0a6549179d..7dedb08780ad66ba243864e5b48bf55a8b7622a9 100644
+--- a/drivers/net/ethernet/zte/zx279133-f7615-smac.c
++++ b/drivers/net/ethernet/zte/zx279133-f7615-smac.c
+@@ -129,7 +129,7 @@ restart:
+ static int f7615_open(struct net_device *dev)
+ {
+ 	struct f7615_smac *s = netdev_priv(dev);
+-	unsigned long user = BIT(s->index + 1);
++	unsigned long user = ZX279133_DATAPATH_USER_SMAC(s->index);
+ 	void __iomem *mode = s->eth->base + 4 * (s->index + 5);
+ 	int ret;
+ 
+@@ -176,7 +176,7 @@ static int f7615_stop(struct net_device *dev)
+ 	phy_disconnect(s->phy);
+ 	netif_carrier_off(dev);
+ 	f7615_smac_config(dev, false, 0, 0);
+-	zx279133_port_datapath_put(s->eth, BIT(s->index + 1), dev);
++	zx279133_port_datapath_put(s->eth, ZX279133_DATAPATH_USER_SMAC(s->index), dev);
+ 	return 0;
+ }
+ 
+@@ -202,11 +202,20 @@ static void f7615_stats(struct net_device *dev, struct rtnl_link_stats64 *stats)
+ 	zx279133_fill_netdev_stats64(dev, &s->common.stats, stats);
+ }
+ 
++static int f7615_setup_tc(struct net_device *dev, enum tc_setup_type type,
++			  void *type_data)
++{
++	struct f7615_smac *s = netdev_priv(dev);
++
++	return zx279133_flow_offload_setup_tc(s->eth, dev, type, type_data);
++}
++
+ static const struct net_device_ops smac_ops = {
+ 	.ndo_open = f7615_open, .ndo_stop = f7615_stop, .ndo_start_xmit = f7615_xmit,
+ 	.ndo_get_stats64 = f7615_stats, .ndo_set_features = f7615_features,
+ 	.ndo_set_mac_address = eth_mac_addr, .ndo_validate_addr = eth_validate_addr,
+ 	.ndo_eth_ioctl = phy_do_ioctl_running,
++	.ndo_setup_tc = f7615_setup_tc,
+ };
+ static const struct ethtool_ops smac_ethtool = {
+ 	.get_link = ethtool_op_get_link,
+@@ -334,7 +343,8 @@ int zx279133_smac_register(struct zx279133_eth *eth)
+ 		snprintf(dev->name, IFNAMSIZ, "lan%u", s->index);
+ 		dev->netdev_ops = &smac_ops;
+ 		dev->ethtool_ops = &smac_ethtool;
+-		dev->hw_features |= NETIF_F_LOOPBACK;
++		dev->hw_features |= NETIF_F_LOOPBACK | NETIF_F_HW_TC;
++		dev->features |= NETIF_F_HW_TC;
+ 		dev->max_mtu = ETH_DATA_LEN;
+ 		dev->tstats = devm_netdev_alloc_pcpu_stats(parent, struct pcpu_sw_netstats);
+ 		if (!dev->tstats) {
+diff --git a/drivers/net/ethernet/zte/zx279133-idm.c b/drivers/net/ethernet/zte/zx279133-idm.c
+index 20fa65a582d56f8f195803c9a2ab5f90c87b01d2..10f8380e334e4bdf24fbb14408c15e31d2f4692b 100644
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -784,15 +784,22 @@ deliver_skb:
+ 				goto release_desc;
+ 			}
+ 
+-			if (READ_ONCE(eth->smac_enabled)) {
++			if (READ_ONCE(eth->smac_enabled) || READ_ONCE(eth->woe_vport) >= 16) {
+ 				unsigned int port = FIELD_GET(GENMASK(21, 16), word1);
++				u16 woe_vport = READ_ONCE(eth->woe_vport);
+ 
+-				if (port >= 2 && port <= 4) {
++				if (READ_ONCE(eth->smac_enabled) && port >= 2 && port <= 4) {
+ 					rx_ndev = rcu_dereference_bh(eth->smacs[port - 2]);
+ 					if (!rx_ndev || !netif_running(rx_ndev)) {
+ 						dev_kfree_skb_any(skb);
+ 						goto release_desc;
+ 					}
++				} else if (woe_vport >= 16 && port == woe_vport) {
++					rx_ndev = rcu_dereference_bh(eth->woe_ndev);
++					if (!rx_ndev || !netif_running(rx_ndev)) {
++						dev_kfree_skb_any(skb);
++						goto release_desc;
++					}
+ 				}
+ 			}
+ 
+@@ -903,6 +910,99 @@ release_desc:
+ 	return rx_work;
+ }
+ 
++struct sk_buff *zx279133_idm_rx_buf_to_skb(struct zx279133_eth *eth,
++					   dma_addr_t dma, u16 len)
++{
++	struct zx279133_rx_page_entry buffer = {};
++	struct page *page, *replacement;
++	struct sk_buff *skb = NULL;
++	void *data;
++
++	if (dma < ZX279133_IDM_RX_PAYLOAD_OFFSET ||
++	    !IS_ALIGNED(dma - ZX279133_IDM_RX_PAYLOAD_OFFSET, PAGE_SIZE))
++		return NULL;
++	if (!zx279133_idm_rx_take_buffer(eth, dma, &buffer) || !buffer.page || buffer.xsk) {
++		if (buffer.xsk)
++			xsk_buff_free(buffer.xdp);
++		return NULL;
++	}
++	page = buffer.page;
++	if (len < ETH_HLEN || len > ZX279133_IDM_RX_FRAME_LIMIT) {
++		zx279133_idm_rx_sync_for_device(eth, page, ZX279133_IDM_RX_FRAME_LIMIT);
++		if (zx279133_idm_rx_post_page(eth, page))
++			zx279133_rx_recycle_page(page);
++		else
++			zx279133_idm_rx_flush_refill(eth);
++		return NULL;
++	}
++	replacement = page_pool_dev_alloc_pages(eth->rx_page_pool);
++	if (replacement) {
++		if (zx279133_idm_rx_post_page(eth, replacement)) {
++			zx279133_rx_recycle_page(replacement);
++			replacement = NULL;
++		} else {
++			zx279133_idm_rx_flush_refill(eth);
++		}
++	}
++	page_pool_dma_sync_for_cpu(zx279133_rx_page_pool(page), page, 0, len);
++	data = page_address(page) + ZX279133_IDM_RX_PAYLOAD_OFFSET;
++	if (replacement) {
++		skb = build_skb(page_address(page), ZX279133_RX_PAGE_SIZE);
++		if (skb) {
++			skb_mark_for_recycle(skb);
++			skb_reserve(skb, data - page_address(page));
++			skb_put(skb, len);
++		} else {
++			zx279133_rx_recycle_page(page);
++		}
++	} else {
++		skb = netdev_alloc_skb(eth->ndev, len + VLAN_HLEN + NET_IP_ALIGN);
++		if (skb) {
++			skb_reserve(skb, NET_IP_ALIGN);
++			memcpy(skb_put(skb, len), data, len);
++		}
++		zx279133_idm_rx_sync_for_device(eth, page, len);
++		if (zx279133_idm_rx_post_page(eth, page))
++			zx279133_rx_recycle_page(page);
++		else
++			zx279133_idm_rx_flush_refill(eth);
++	}
++	return skb;
++}
++
++bool zx279133_idm_rx_read_origin(struct zx279133_eth *eth, dma_addr_t dma,
++				 u16 len, void *dst, size_t max_len)
++{
++	struct zx279133_rx_page_entry buffer = {};
++	struct page *page;
++
++	if (dma < ZX279133_IDM_RX_PAYLOAD_OFFSET ||
++	    !IS_ALIGNED(dma - ZX279133_IDM_RX_PAYLOAD_OFFSET, PAGE_SIZE))
++		return false;
++	if (!zx279133_idm_rx_take_buffer(eth, dma, &buffer) ||
++	    !buffer.page || buffer.xsk) {
++		if (buffer.xsk)
++			xsk_buff_free(buffer.xdp);
++		return false;
++	}
++	page = buffer.page;
++	if (len && len <= max_len) {
++		page_pool_dma_sync_for_cpu(zx279133_rx_page_pool(page), page,
++					   0, len);
++		memcpy(dst, page_address(page) + ZX279133_IDM_RX_PAYLOAD_OFFSET,
++		       len);
++	}
++	zx279133_idm_rx_sync_for_device(eth, page,
++					min_t(u16, len,
++					      ZX279133_IDM_RX_FRAME_LIMIT));
++	if (zx279133_idm_rx_post_page(eth, page))
++		zx279133_rx_recycle_page(page);
++	else
++		zx279133_idm_rx_flush_refill(eth);
++
++	return len > 0 && len <= max_len;
++}
++
+ static int zx279133_idm_rx_alloc_post(struct zx279133_eth *eth)
+ {
+ 	struct xdp_buff *xdp;
+diff --git a/drivers/net/ethernet/zte/zx279133-main.c b/drivers/net/ethernet/zte/zx279133-main.c
+index e37a241f3d755e62a086d847861e1280e99ff8f2..f926f0e24db5ae98a7709e895d111963e3458b28 100644
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -183,6 +183,7 @@ int zx279133_hardware_prepare(struct zx279133_eth *eth)
+ 	eth->serdes_interface = eth->host_interface;
+ 	usleep_range(2000, 2500);
+ 	eth->hardware_prepared = true;
++	zx279133_flow_offload_replay_hosts(eth);
+ 	zx279133_xmac_stats_start(eth);
+ 	zx279133_ptp_start(eth);
+ 
+@@ -262,6 +263,11 @@ static const struct zx279133_mac_port zx279133_f7615_port = {
+ 	.direct = true,
+ };
+ 
++static void zx279133_woe_remove_action(void *data)
++{
++	zx279133_woe_remove(data);
++}
++
+ static int zx279133_eth_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -571,7 +577,7 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 			     NETDEV_XDP_ACT_NDO_XMIT |
+ 			     NETDEV_XDP_ACT_XSK_ZEROCOPY;
+ 	if (eth->port->direct) {
+-		netdev_features_t untested = NETIF_F_HW_TC | NETIF_F_RXHASH |
++		netdev_features_t untested = NETIF_F_RXHASH |
+ 					     NETIF_F_RXCSUM | NETIF_F_HW_CSUM;
+ 
+ 		ndev->features &= ~untested;
+@@ -723,6 +729,13 @@ static int zx279133_eth_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to populate LAN child devices\n");
+ 
++	ret = zx279133_woe_init(eth);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to initialize WOE\n");
++	ret = devm_add_action_or_reset(dev, zx279133_woe_remove_action, eth);
++	if (ret)
++		return ret;
++
+ 	dev_info(dev, "WAN netdev and LAN child devices registered\n");
+ 
+ 	return 0;
+diff --git a/drivers/net/ethernet/zte/zx279133-netdev.c b/drivers/net/ethernet/zte/zx279133-netdev.c
+index 222cf626ab08b5295e604e32fc45747061302996..fa656d166ae135acdff257440da11cc078d7340b 100644
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -1786,8 +1786,6 @@ static int zx279133_setup_tc(struct net_device *ndev,
+ {
+ 	struct zx279133_eth *eth = netdev_priv(ndev);
+ 
+-	if (eth->port->direct)
+-		return -EOPNOTSUPP;
+ 	return zx279133_flow_offload_setup_tc(eth, ndev, type,
+ 					     type_data);
+ }
+diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
+index 977ea632908974f46c0065432ad16d9c2a3f2dee..64e906aab610096636dfe1ab2b1bb188ee49ee92 100644
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -433,6 +433,7 @@ static int zx279133_smmu0_write(struct zx279133_eth *eth, u32 addr_ind,
+  * carrying the port-attribute word the SPA multi-forward engine consults
+  * to accept CPU-originated frames for a port.
+  */
++#define F7615_DIRECT_PC 6144
+ #define ZX279133_MF_ERAM_BASE_BLOCK	17106
+ #define ZX279133_VLAN_ERAM_BASE_BLOCK	12288
+ 
+@@ -440,6 +441,10 @@ static const u32 zx279133_vlan0_entry[ZX279133_SMMU0_WORDS] = {
+ 	0xffc00000, 0x0000ffff, 0xffffffff, 0x00003003,
+ };
+ 
++static const u32 zx279133_vlan0_direct_entry[ZX279133_SMMU0_WORDS] = {
++	0xffc00000, 0x0000ffff, 0xffffffff, 0x00003ff3,
++};
++
+ /*
+  * np_ppu_init() tail recovered from np.ko: the i-key response FIFO almost
+  * full config, the global L2 MTU (SE ERAM sdt 1) and the per-wanid L3 MTU
+@@ -488,23 +493,42 @@ void zx279133_program_spa_uc_macs(struct zx279133_eth *eth)
+ 	struct netdev_hw_addr *ha;
+ 	unsigned int i, n = 0;
+ 
++	unsigned int start = eth->woe_mac_valid ? 1 : 0;
++	unsigned int cap = ARRAY_SIZE(addrs) - start;
++
+ 	netif_addr_lock_bh(ndev);
+ 	netdev_for_each_uc_addr(ha, ndev) {
+-		if (n == ARRAY_SIZE(addrs)) {
++		if (n == cap) {
+ 			netdev_warn(ndev,
+-				    "%u unicast addresses, only %zu forwarded in hardware\n",
+-				    netdev_uc_count(ndev), ARRAY_SIZE(addrs));
++				    "%u unicast addresses, only %u forwarded in hardware\n",
++				    netdev_uc_count(ndev), cap);
+ 			break;
+ 		}
+ 		ether_addr_copy(addrs[n++], ha->addr);
+ 	}
+ 	netif_addr_unlock_bh(ndev);
+ 
+-	for (i = 0; i < ARRAY_SIZE(addrs); i++)
+-		zx279133_spa_onu_mac_write(eth, ZX279133_WANID_CPU_MAC_COUNT + i,
++	if (eth->woe_mac_valid)
++		zx279133_spa_onu_mac_write(eth, ZX279133_WANID_CPU_MAC_COUNT,
++					   eth->woe_mac);
++	for (i = 0; i < cap; i++)
++		zx279133_spa_onu_mac_write(eth, ZX279133_WANID_CPU_MAC_COUNT + start + i,
+ 					   i < n ? addrs[i] : NULL);
+ }
+ 
++void zx279133_program_spa_woe_mac(struct zx279133_eth *eth, const u8 *addr)
++{
++	if (addr && is_valid_ether_addr(addr)) {
++		ether_addr_copy(eth->woe_mac, addr);
++		eth->woe_mac_valid = true;
++	} else {
++		eth_zero_addr(eth->woe_mac);
++		eth->woe_mac_valid = false;
++	}
++	if (READ_ONCE(eth->hardware_prepared))
++		zx279133_program_spa_uc_macs(eth);
++}
++
+ static int __zx279133_program_one_wanid_cpu_mac(struct zx279133_eth *eth,
+ 						unsigned int wanid,
+ 						const u8 *addr)
+@@ -824,10 +848,12 @@ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth)
+ 	/* SDT0 is a 4096-entry, 128-bit VLAN action table. Apply the board-proven
+ 	 * port policy to VID 0 and to the switch's private service tags.
+ 	 */
++	const u32 *vlan0 = eth->port->direct ? zx279133_vlan0_direct_entry :
++					      zx279133_vlan0_entry;
++
+ 	ret = zx279133_smmu0_write(eth,
+ 				  ZX279133_VLAN_ERAM_BASE_BLOCK << 7,
+-				  zx279133_vlan0_entry,
+-				  ARRAY_SIZE(zx279133_vlan0_entry),
++				  vlan0, ARRAY_SIZE(zx279133_vlan0_entry),
+ 				  ZX279133_SMMU0_CMD_WRITE);
+ 	if (ret)
+ 		return ret;
+@@ -1136,12 +1162,12 @@ static const u32 zx279133_lan_vport_mf[][ZX279133_SMMU0_WORDS] = {
+  * PPU: the PPPoE header is removed on the way in and added on the way out,
+  * neither of which a LAN-type port does.
+  */
+-static int zx279133_lan_vport_mode_write(struct zx279133_eth *eth, u16 vport,
+-					 bool wan)
++static int zx279133_vport_proto_and_type_write(struct zx279133_eth *eth,
++						 u16 vport, bool wan)
+ {
+ 	u32 table[ZX279133_PRO_BLOCKS_PER_PORT][ZX279133_SMMU0_WORDS];
+ 	u32 addr = (ZX279133_PORT_TYPE_ERAM_BASE_BLOCK + vport) << 7;
+-	u32 mf[ZX279133_SMMU0_WORDS], type[ZX279133_SMMU0_WORDS];
++	u32 type[ZX279133_SMMU0_WORDS];
+ 	int ret;
+ 
+ 	memcpy(table, wan ? zx279133_wan_proto_table : zx279133_lan_proto_table,
+@@ -1157,6 +1183,26 @@ static int zx279133_lan_vport_mode_write(struct zx279133_eth *eth, u16 vport,
+ 	if (ret)
+ 		return ret;
+ 
++	ret = zx279133_smmu0_read(eth, addr, type, ARRAY_SIZE(type),
++				  ZX279133_SMMU0_CMD_READ);
++	if (ret)
++		return ret;
++	if (wan)
++		type[3] &= ~ZX279133_PORT_TYPE_LAN;
++	else
++		type[3] |= ZX279133_PORT_TYPE_LAN;
++
++	return zx279133_smmu0_write(eth, addr, type, ARRAY_SIZE(type),
++				    ZX279133_SMMU0_CMD_WRITE);
++}
++
++static int zx279133_lan_vport_mode_write(struct zx279133_eth *eth, u16 vport,
++					 bool wan)
++{
++	u32 mf[ZX279133_SMMU0_WORDS];
++	int ret;
++
++
+ 	memcpy(mf, zx279133_lan_vport_mf[vport - ZX279133_LAN_VPORT_FIRST],
+ 	       sizeof(mf));
+ 	if (wan) {
+@@ -1167,17 +1213,46 @@ static int zx279133_lan_vport_mode_write(struct zx279133_eth *eth, u16 vport,
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = zx279133_smmu0_read(eth, addr, type, ARRAY_SIZE(type),
+-				  ZX279133_SMMU0_CMD_READ);
++	return zx279133_vport_proto_and_type_write(eth, vport, wan);
++}
++
++int zx279133_eram_read(struct zx279133_eth *eth, u32 block, u32 *data)
++{
++	return zx279133_smmu0_read(eth, block << 7, data, ZX279133_SMMU0_WORDS,
++				   ZX279133_SMMU0_CMD_READ);
++}
++
++int zx279133_eram_write(struct zx279133_eth *eth, u32 block, const u32 *data)
++{
++	return zx279133_smmu0_write(eth, block << 7, data, ZX279133_SMMU0_WORDS,
++				    ZX279133_SMMU0_CMD_WRITE);
++}
++
++int zx279133_woe_vport_prepare(struct zx279133_eth *eth, u16 vport, bool wan)
++{
++	u32 attr, mf[ZX279133_SMMU0_WORDS];
++	int ret;
++
++	if (vport < 16 || vport > 48)
++		return -EINVAL;
++
++	ret = zx279133_vport_proto_and_type_write(eth, vport, wan);
+ 	if (ret)
+ 		return ret;
+-	if (wan)
+-		type[3] &= ~ZX279133_PORT_TYPE_LAN;
+-	else
+-		type[3] |= ZX279133_PORT_TYPE_LAN;
+ 
+-	return zx279133_smmu0_write(eth, addr, type, ARRAY_SIZE(type),
+-				    ZX279133_SMMU0_CMD_WRITE);
++	ret = zx279133_spa_indirect_read(eth, vport, 19, &attr);
++	if (ret)
++		return ret;
++	attr = (attr & ~BIT(17)) | BIT(18) | (wan ? BIT(17) : 0);
++	ret = zx279133_spa_indirect_write(eth, vport, 19, attr);
++	if (ret)
++		return ret;
++
++	ret = zx279133_eram_read(eth, ZX279133_MF_ERAM_BASE_BLOCK + vport, mf);
++	if (ret)
++		return ret;
++	mf[3] = (mf[3] & ~BIT(17)) | BIT(18) | (wan ? BIT(17) : 0);
++	return zx279133_mf_eram_entry_write(eth, vport, mf);
+ }
+ 
+ static int zx279133_lan_vport_bringup(struct zx279133_eth *eth)
+@@ -1264,7 +1339,7 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 	reg &= ~GENMASK(23, 0);
+-	reg |= eth->port->direct ? (538 << 1) | BIT(0) : 0x8015;
++	reg |= eth->port->direct ? (F7615_DIRECT_PC << 1) | BIT(0) : 0x8015;
+ 	ret = zx279133_spa_indirect_write(eth, 5, 0, reg);
+ 	if (ret)
+ 		return ret;
+@@ -1333,7 +1408,7 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
+ 			ret = zx279133_spa_indirect_read(eth, port, 0, &reg);
+ 			if (ret)
+ 				return ret;
+-			reg = (reg & ~GENMASK(23, 0)) | (538 << 1) | BIT(0);
++			reg = (reg & ~GENMASK(23, 0)) | (F7615_DIRECT_PC << 1) | BIT(0);
+ 			ret = zx279133_spa_indirect_write(eth, port, 0, reg);
+ 			if (!ret)
+ 				ret = zx279133_proto_table_write(eth, port, zx279133_lan_proto_table);
+@@ -2020,6 +2095,39 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
+ 	return 0;
+ }
+ 
++/* Physical UNI ports use the original PC 538 CPU framing on misses.
++ * PC 10 expects the routed-LAN parser context. Admit only untagged,
++ * unfragmented IPv4 TCP/UDP tuples already installed in SDT14 by Linux.
++ * The board firmware CRC and the vacant instruction range are checked
++ * before publishing this program. Radio vports retain their own entry.
++ */
++static const u64 f7615_direct_dispatch[] = {
++	0x0701400018280523ULL, /* ld r5, h3+20 */
++	0x0000000000000000ULL, /* nop */
++	0x0501802a00000527ULL, /* mov r6[7:0], r5[15:8] */
++	0x0000000000000000ULL, /* nop */
++	0x0700c00008180520ULL, /* ld r3[7:0], h1+12 */
++	0x07010000081a0520ULL, /* ld r4[7:0], h1+13 */
++	0x0290101800034507ULL, /* b.ne r3[7:0], 8, #538 */
++	0x0290102000034407ULL, /* b.ne r4[7:0], 0, #538 */
++	0x0700c000081c0520ULL, /* ld r3[7:0], h1+14 */
++	0x0701000008280520ULL, /* ld r4[7:0], h1+20 */
++	0x02901018001344a7ULL, /* b.ne r3[7:0], 0x45, #538 */
++	0x0290102000034405ULL, /* b.ne r4[5:0], 0, #538 */
++	0x0700c000082a0520ULL, /* ld r3[7:0], h1+21 */
++	0x07010000082e0520ULL, /* ld r4[7:0], h1+23 */
++	0x0290101800034407ULL, /* b.ne r3[7:0], 0, #538 */
++	0x0290c020000220c7ULL, /* b.eq r4[7:0], 6, build_key */
++	0x0290102000034627ULL, /* b.ne r4[7:0], 17, #538 */
++	0x0150d00000000522ULL, /* kmovi key[13..15], 0 */
++	0x07500000082e0520ULL, /* kld key[0..0], h1+23 */
++	0x0750100008340527ULL, /* kld key[1..8], h1+26 */
++	0x0750900008440523ULL, /* kld key[9..12], h1+34 */
++	0x00180001c0800004ULL, /* lkup.hash s1, #14 */
++	0x01080c0b810d4be0ULL, /* [r36.31] br #538 */
++	0x01080c0c00050520ULL, /* br #10 */
++};
++
+ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ {
+ 	const struct firmware *fw;
+@@ -2091,6 +2199,20 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ 		p += 32;
+ 	}
+ 
++	if (eth->port->direct) {
++		if (fw->size != 103456 || first > F7615_DIRECT_PC ||
++		    (crc32_le(~0U, fw->data, fw->size) ^ ~0U) != 0x6facb7f6) {
++			ret = -EINVAL;
++			goto out_gate;
++		}
++		for (i = 0; i < ARRAY_SIZE(f7615_direct_dispatch); i += 4) {
++			ret = zx279133_ppu_hash_write(eth, F7615_DIRECT_PC + i,
++						      f7615_direct_dispatch + i);
++			if (ret)
++				goto out_gate;
++		}
++	}
++
+ 	if (hash) {
+ 		ret = zx279133_ppu_rx_hash_prepare(eth, fw);
+ 		if (ret)
+diff --git a/drivers/net/ethernet/zte/zx279133-offload.c b/drivers/net/ethernet/zte/zx279133-offload.c
+index f423c40d8e8635dc1dbe897cc5304ef622c3012a..35c1ed3f63b07d3d96bf96c8c36a9dea3cdbadab 100644
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -9,6 +9,7 @@
+ #include <linux/if_pppox.h>
+ #include <linux/ipv6.h>
+ #include <linux/jiffies.h>
++#include <linux/moduleparam.h>
+ #include <linux/rhashtable.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+@@ -17,13 +18,24 @@
+ #include <linux/unaligned.h>
+ #include <linux/xarray.h>
+ 
++#include <linux/if_bridge.h>
++#include <linux/workqueue.h>
++
+ #include <net/flow_offload.h>
++#include <net/switchdev.h>
+ #include <net/dsa.h>
+ #include <net/dsa_zx279133_rtl8372n.h>
+ #include <net/pkt_cls.h>
+ 
+ #include "zx279133.h"
+ 
++/* Opt in to direct-board flow installation during qualification. Clearing
++ * this stops new entries; tear down the flowtable to remove existing ones.
++ */
++static bool direct_flow_enable;
++module_param(direct_flow_enable, bool, 0600);
++MODULE_PARM_DESC(direct_flow_enable, "Allow new direct-port hardware flow entries");
++
+ #define ZX279133_FAST_KEY_SIZE		16
+ #define ZX279133_FAST_DATA_SIZE		32
+ #define ZX279133_FAST_IKEY_SIZE		16
+@@ -55,6 +67,8 @@
+ /* SDT 9 host entries: CRC selector and the valid/type bits of word 3. */
+ #define ZX279133_HOST_SELECTOR		0x00
+ #define ZX279133_HOST_FLAGS		0xa0000000
++#define ZX279133_SDT110_SELECTOR	0x00
++#define ZX279133_ROUTER_PPU_PORT	6
+ 
+ enum zx279133_flow_port {
+ 	ZX279133_FLOW_PORT_NONE,
+@@ -91,6 +105,8 @@ struct zx279133_flow_host {
+ 	u8 zcell;
+ 	u8 zaddr;
+ 	unsigned int users;
++	bool learned;
++	bool in_hw;
+ };
+ 
+ struct zx279133_flow_entry {
+@@ -140,6 +156,12 @@ struct zx279133_flow_offload {
+ 	struct rhashtable reply_flows;
+ 	struct list_head block_cb_list;
+ 	struct list_head hosts;
++	struct workqueue_struct *fdb_wq;
++	struct notifier_block switchdev_nb;
++	struct notifier_block netdev_nb;
++	bool notifiers_registered;
++	u8 router_mac[ETH_ALEN];
++	bool router_mac_valid;
+ 	DECLARE_BITMAP(zcam_used, ZX279133_ZCAM_SLOTS);
+ 	unsigned long *ddr_used;
+ 	DECLARE_BITMAP(ikey_used, ZX279133_FAST_IKEY_DEPTH);
+@@ -149,6 +171,14 @@ struct zx279133_flow_offload {
+ 	u16 fast_full_zcam_used;
+ };
+ 
++struct zx279133_fdb_work {
++	struct work_struct work;
++	struct zx279133_flow_offload *offload;
++	u8 mac[ETH_ALEN];
++	u16 port;
++	bool add;
++};
++
+ static const struct rhashtable_params zx279133_flow_key_ht_params = {
+ 	.head_offset = offsetof(struct zx279133_flow_entry, key_node),
+ 	.key_offset = offsetof(struct zx279133_flow_entry, key),
+@@ -406,56 +436,84 @@ static void zx279133_host_entry_build(u32 *w, const u8 *mac, u16 port)
+ 	w[3] = mac[0] | ZX279133_HOST_FLAGS;
+ }
+ 
+-static struct zx279133_flow_host *
+-zx279133_host_get(struct zx279133_flow_offload *offload, const u8 *mac,
+-		  u16 port)
++static int zx279133_host_hw_program(struct zx279133_flow_offload *offload,
++				    struct zx279133_flow_host *host)
+ {
+-	struct zx279133_flow_host *host;
+ 	u8 key[ZX279133_FAST_KEY_SIZE] = {};
+ 	u32 w[4];
+-	int i;
++	int i, ret;
++
++	if (!READ_ONCE(offload->eth->hardware_prepared))
++		return 0;
++
++	if (!host->in_hw) {
++		/* The hash input is the selector, then the key: MAC LSB first, VID. */
++		for (i = 0; i < ETH_ALEN; i++)
++			key[i] = host->mac[ETH_ALEN - 1 - i];
++		ret = zx279133_zcam_alloc(offload, key, ZX279133_HOST_SELECTOR,
++					  &host->zblock, &host->zcell,
++					  &host->zaddr);
++		if (ret)
++			return ret;
++	}
++
++	zx279133_host_entry_build(w, host->mac, host->port);
++	ret = zx279133_zcam_write(offload, host->zblock, host->zcell,
++				  host->zaddr, w, ARRAY_SIZE(w));
++	if (ret) {
++		if (!host->in_hw)
++			clear_bit(zx279133_zcam_slot(host->zblock, host->zcell,
++						     host->zaddr),
++				  offload->zcam_used);
++		return ret;
++	}
++	host->in_hw = true;
++	return 0;
++}
++
++static struct zx279133_flow_host *
++zx279133_host_alloc_or_update(struct zx279133_flow_offload *offload,
++			      const u8 *mac, u16 port, bool flow_ref)
++{
++	struct zx279133_flow_host *host;
+ 
+ 	list_for_each_entry(host, &offload->hosts, node) {
+ 		if (!ether_addr_equal(host->mac, mac))
+ 			continue;
+-		/* The host has moved to another LAN port. */
+-		if (host->port != port) {
+-			zx279133_host_entry_build(w, mac, port);
+-			if (zx279133_zcam_write(offload, host->zblock,
+-						host->zcell, host->zaddr, w,
+-						ARRAY_SIZE(w)))
+-				return NULL;
++		if (host->port != port || !host->in_hw) {
+ 			host->port = port;
++			if (zx279133_host_hw_program(offload, host))
++				return NULL;
+ 		}
+-		host->users++;
++		if (flow_ref)
++			host->users++;
++		else
++			host->learned = true;
+ 		return host;
+ 	}
+ 
+ 	host = kzalloc(sizeof(*host), GFP_KERNEL);
+ 	if (!host)
+ 		return NULL;
+-	/* The hash input is the selector, then the key: MAC LSB first, VID. */
+-	for (i = 0; i < ETH_ALEN; i++)
+-		key[i] = mac[ETH_ALEN - 1 - i];
+-	if (zx279133_zcam_alloc(offload, key, ZX279133_HOST_SELECTOR,
+-				&host->zblock, &host->zcell, &host->zaddr))
+-		goto err_free;
+-	zx279133_host_entry_build(w, mac, port);
+-	if (zx279133_zcam_write(offload, host->zblock, host->zcell,
+-				host->zaddr, w, ARRAY_SIZE(w)))
+-		goto err_release;
+ 	ether_addr_copy(host->mac, mac);
+ 	host->port = port;
+-	host->users = 1;
++	if (zx279133_host_hw_program(offload, host)) {
++		kfree(host);
++		return NULL;
++	}
++	if (flow_ref)
++		host->users = 1;
++	else
++		host->learned = true;
+ 	list_add(&host->node, &offload->hosts);
+ 	return host;
++}
+ 
+-err_release:
+-	clear_bit(zx279133_zcam_slot(host->zblock, host->zcell, host->zaddr),
+-		  offload->zcam_used);
+-err_free:
+-	kfree(host);
+-	return NULL;
++static struct zx279133_flow_host *
++zx279133_host_get(struct zx279133_flow_offload *offload, const u8 *mac,
++		  u16 port)
++{
++	return zx279133_host_alloc_or_update(offload, mac, port, true);
+ }
+ 
+ static void zx279133_host_free(struct zx279133_flow_offload *offload,
+@@ -464,13 +522,17 @@ static void zx279133_host_free(struct zx279133_flow_offload *offload,
+ {
+ 	u32 w[4] = {};
+ 
+-	if (clear_hardware &&
+-	    zx279133_zcam_write(offload, host->zblock, host->zcell,
+-				host->zaddr, w, ARRAY_SIZE(w)))
+-		dev_warn(offload->eth->dev, "failed to clear host %pM\n",
+-			 host->mac);
+-	clear_bit(zx279133_zcam_slot(host->zblock, host->zcell, host->zaddr),
+-		  offload->zcam_used);
++	if (host->in_hw) {
++		if (clear_hardware &&
++		    zx279133_zcam_write(offload, host->zblock, host->zcell,
++					host->zaddr, w, ARRAY_SIZE(w)))
++			dev_warn(offload->eth->dev, "failed to clear host %pM\n",
++				 host->mac);
++		clear_bit(zx279133_zcam_slot(host->zblock, host->zcell,
++					     host->zaddr),
++			  offload->zcam_used);
++		host->in_hw = false;
++	}
+ 	list_del(&host->node);
+ 	kfree(host);
+ }
+@@ -478,10 +540,141 @@ static void zx279133_host_free(struct zx279133_flow_offload *offload,
+ static void zx279133_host_put(struct zx279133_flow_offload *offload,
+ 			      struct zx279133_flow_host *host)
+ {
+-	if (host && !--host->users)
++	if (host && !--host->users && !host->learned)
+ 		zx279133_host_free(offload, host, true);
+ }
+ 
++static void zx279133_host_learn_set(struct zx279133_flow_offload *offload,
++				    const u8 *mac, u16 port)
++{
++	mutex_lock(&offload->eth->datapath_lock);
++	mutex_lock(&offload->lock);
++	zx279133_host_alloc_or_update(offload, mac, port, false);
++	mutex_unlock(&offload->lock);
++	mutex_unlock(&offload->eth->datapath_lock);
++}
++
++static void zx279133_host_learn_del(struct zx279133_flow_offload *offload,
++				    const u8 *mac)
++{
++	struct zx279133_flow_host *host, *next;
++
++	mutex_lock(&offload->eth->datapath_lock);
++	mutex_lock(&offload->lock);
++	list_for_each_entry_safe(host, next, &offload->hosts, node) {
++		if (!ether_addr_equal(host->mac, mac))
++			continue;
++		host->learned = false;
++		if (!host->users)
++			zx279133_host_free(offload, host,
++					   READ_ONCE(offload->eth->hardware_prepared));
++		break;
++	}
++	mutex_unlock(&offload->lock);
++	mutex_unlock(&offload->eth->datapath_lock);
++}
++
++int zx279133_offload_router_mac_set(struct zx279133_eth *eth, const u8 *mac,
++				    bool add)
++{
++	struct zx279133_flow_offload *offload;
++
++	if (!eth || !mac || !is_valid_ether_addr(mac))
++		return -EINVAL;
++	offload = eth->flow_offload;
++	if (!offload)
++		return 0;
++	if (!add) {
++		zx279133_host_learn_del(offload, mac);
++		return 0;
++	}
++	mutex_lock(&eth->datapath_lock);
++	mutex_lock(&offload->lock);
++	if (!zx279133_host_alloc_or_update(offload, mac,
++					   ZX279133_ROUTER_PPU_PORT, false)) {
++		mutex_unlock(&offload->lock);
++		mutex_unlock(&eth->datapath_lock);
++		return -ENOSPC;
++	}
++	mutex_unlock(&offload->lock);
++	mutex_unlock(&eth->datapath_lock);
++	return 0;
++}
++
++void zx279133_flow_offload_replay_hosts(struct zx279133_eth *eth)
++{
++	struct zx279133_flow_offload *offload = eth->flow_offload;
++	struct zx279133_flow_host *host;
++
++	if (!offload)
++		return;
++
++	mutex_lock(&offload->lock);
++	list_for_each_entry(host, &offload->hosts, node)
++		zx279133_host_hw_program(offload, host);
++	mutex_unlock(&offload->lock);
++}
++
++int zx279133_offload_sdt110_alloc(struct zx279133_eth *eth, const u8 *mac,
++				  u8 *zblock, u8 *zcell, u8 *zaddr,
++				  const u32 *row)
++{
++	struct zx279133_flow_offload *offload = eth->flow_offload;
++	u8 key[ZX279133_FAST_KEY_SIZE] = {};
++	u32 entry[8];
++	u8 *bytes = (u8 *)entry;
++	int i, ret;
++
++	if (!offload || !mac || !row)
++		return -EINVAL;
++
++	for (i = 0; i < ETH_ALEN; i++)
++		key[i] = mac[ETH_ALEN - 1 - i];
++
++	/* A ZCAM address selects candidates. SDT110 still compares the
++	 * reversed MAC in bytes 25..30 of each valid 32-byte entry.
++	 */
++	memcpy(entry, row, sizeof(entry));
++	memcpy(bytes + 25, key, ETH_ALEN);
++	bytes[31] = 0xc0;
++
++	mutex_lock(&offload->lock);
++	if (!READ_ONCE(eth->hardware_prepared)) {
++		mutex_unlock(&offload->lock);
++		return -ENETDOWN;
++	}
++	ret = zx279133_zcam_alloc(offload, key, ZX279133_SDT110_SELECTOR,
++				  zblock, zcell, zaddr);
++	if (!ret) {
++		ret = zx279133_zcam_write(offload, *zblock, *zcell, *zaddr,
++					  entry, ARRAY_SIZE(entry));
++		if (ret)
++			clear_bit(zx279133_zcam_slot(*zblock, *zcell, *zaddr),
++				  offload->zcam_used);
++	}
++	mutex_unlock(&offload->lock);
++	return ret;
++}
++
++int zx279133_offload_sdt110_clear(struct zx279133_eth *eth,
++				  u8 zblock, u8 zcell, u8 zaddr)
++{
++	struct zx279133_flow_offload *offload = eth->flow_offload;
++	u32 zero[8] = {};
++	int ret = 0;
++
++	if (!offload)
++		return 0;
++
++	mutex_lock(&offload->lock);
++	if (READ_ONCE(eth->hardware_prepared))
++		ret = zx279133_zcam_write(offload, zblock, zcell, zaddr,
++					  zero, ARRAY_SIZE(zero));
++	clear_bit(zx279133_zcam_slot(zblock, zcell, zaddr), offload->zcam_used);
++	mutex_unlock(&offload->lock);
++	return ret;
++}
++
+ static void zx279133_ddr_write(struct zx279133_flow_offload *offload,
+ 			       u32 bucket, const u32 *table)
+ {
+@@ -614,7 +807,8 @@ static void zx279133_fast_response_build(u8 *fast,
+ 					 enum zx279133_flow_port ingress,
+ 					 enum zx279133_flow_port egress,
+ 					 u16 gemport, u16 ikey, u16 stat,
+-					 bool has_stat, bool pppoe, u8 wanid)
++					 bool has_stat, bool pppoe, u8 wanid,
++					 bool direct)
+ {
+ 	int i;
+ 
+@@ -635,7 +829,7 @@ static void zx279133_fast_response_build(u8 *fast,
+ 	if (has_stat)
+ 		fast[29] |= BIT(4);
+ 	fast[30] = BIT(5) | BIT(4) | BIT(3);
+-	if (ingress == ZX279133_FLOW_PORT_LAN) {
++	if (ingress == ZX279133_FLOW_PORT_LAN || direct) {
+ 		/*
+ 		 * The LAN entry program has already removed the RTL8372N
+ 		 * transport tag, so the frame keeps its VLAN action and only a
+@@ -810,6 +1004,21 @@ static int zx279133_flow_lan_vid(struct zx279133_eth *eth,
+  * WAN port, or the transport VID of a LAN port. A LAN port switched to
+  * WAN-type, a second WAN, counts as WAN; 0 when a LAN device is not one port.
+  */
++static u16 zx279133_direct_port_of(struct zx279133_eth *eth,
++				     const struct net_device *dev)
++{
++	unsigned int i;
++
++	if (!eth->port->direct || !dev)
++		return 0;
++	if (dev == eth->ndev)
++		return eth->port->tx_port;
++	for (i = 0; i < ARRAY_SIZE(eth->smacs); i++)
++		if (dev == rcu_access_pointer(eth->smacs[i]))
++			return i + 2;
++	return 0;
++}
++
+ static enum zx279133_flow_port
+ zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
+ 		       u16 *gemport)
+@@ -819,6 +1028,22 @@ zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
+ 
+ 	if (!dev)
+ 		return ZX279133_FLOW_PORT_NONE;
++	if (eth->port->direct) {
++		u16 direct_port = zx279133_direct_port_of(eth, dev);
++
++		if (direct_port) {
++			*gemport = direct_port;
++			return ZX279133_FLOW_PORT_LAN;
++		}
++		if (dev == rcu_access_pointer(eth->woe_ndev) &&
++		    READ_ONCE(eth->woe_vport) >= 16) {
++			*gemport = READ_ONCE(eth->woe_vport);
++			return READ_ONCE(eth->woe_wan_mode) ?
++				ZX279133_FLOW_PORT_WAN :
++				ZX279133_FLOW_PORT_LAN;
++		}
++		return ZX279133_FLOW_PORT_NONE;
++	}
+ 	if (dev == eth->ndev) {
+ 		*gemport = zx279133_tx_port;
+ 		return ZX279133_FLOW_PORT_WAN;
+@@ -1016,12 +1241,21 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	u8 ip_proto;
+ 	int ret;
+ 
++	if (offload->eth->port->direct && !READ_ONCE(direct_flow_enable))
++		return -EOPNOTSUPP;
++
+ 	ret = zx279133_flow_parse(offload, bind_dev, f, &data, &xlate,
+ 				  &ingress, &egress, &gemport, &ip_proto,
+ 				  &pppoe_sid, &ipv6);
+ 	if (ret)
+ 		return ret;
+ 
++	if (offload->eth->port->direct && gemport == READ_ONCE(offload->eth->woe_vport)) {
++		ret = zx279133_woe_tx_admit(offload->eth);
++		if (ret)
++			return ret;
++	}
++
+ 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+ 	if (!entry)
+ 		return -ENOMEM;
+@@ -1149,7 +1383,8 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 		goto out_release_stat;
+ 	zx279133_fast_response_build(fast, &data, &xlate, ingress, egress,
+ 				     gemport, entry->ikey, entry->stat,
+-				     entry->has_stat, pppoe, entry->wanid);
++				     entry->has_stat, pppoe, entry->wanid,
++				     offload->eth->port->direct);
+ 	if (full) {
+ 		zx279133_fast_full_table_build(table, fast, entry->key,
+ 					       entry->age);
+@@ -1189,7 +1424,8 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
+ 	 * client and for the gateway behind a LAN port used as a second WAN.
+ 	 * Without one they still work, through the CPU.
+ 	 */
+-	if (egress == ZX279133_FLOW_PORT_LAN) {
++	if (egress == ZX279133_FLOW_PORT_LAN ||
++	    (offload->eth->port->direct && gemport == READ_ONCE(offload->eth->woe_vport))) {
+ 		entry->host = zx279133_host_get(offload, data.eth.h_dest,
+ 						gemport);
+ 		if (!entry->host)
+@@ -1453,11 +1689,26 @@ zx279133_flow_entries_clear(struct zx279133_flow_offload *offload,
+ 		zx279133_flow_entry_unindex(offload, entry);
+ 		kfree(entry);
+ 	}
+-	list_for_each_entry_safe(host, next, &offload->hosts, node)
++	list_for_each_entry_safe(host, next, &offload->hosts, node) {
++		if (host->learned) {
++			host->users = 0;
++			if (!clear_hardware)
++				host->in_hw = false;
++			continue;
++		}
+ 		zx279133_host_free(offload, host, clear_hardware);
++	}
+ 	xa_destroy(&offload->flows);
+ 	xa_init(&offload->flows);
+ 	bitmap_zero(offload->zcam_used, ZX279133_ZCAM_SLOTS);
++	if (clear_hardware) {
++		list_for_each_entry(host, &offload->hosts, node)
++			if (host->in_hw)
++				__set_bit(zx279133_zcam_slot(host->zblock,
++							     host->zcell,
++							     host->zaddr),
++					  offload->zcam_used);
++	}
+ 	bitmap_zero(offload->ddr_used, ZX279133_DDR_BUCKETS);
+ 	bitmap_zero(offload->ikey_used, ZX279133_FAST_IKEY_DEPTH);
+ 	bitmap_zero(offload->age_used, ZX279133_FAST_AGE_DEPTH);
+@@ -1643,11 +1894,163 @@ static const struct attribute_group zx279133_wan_ports_group = {
+ 	.attrs = zx279133_wan_ports_attrs,
+ };
+ 
++static void zx279133_fdb_work_fn(struct work_struct *work)
++{
++	struct zx279133_fdb_work *fw = container_of(work, struct zx279133_fdb_work,
++						    work);
++
++	if (fw->add)
++		zx279133_host_learn_set(fw->offload, fw->mac, fw->port);
++	else
++		zx279133_host_learn_del(fw->offload, fw->mac);
++	kfree(fw);
++}
++
++static void zx279133_fdb_queue(struct zx279133_flow_offload *offload,
++			       const u8 *mac, u16 port, bool add)
++{
++	struct zx279133_fdb_work *fw;
++
++	if (!offload->fdb_wq || !mac || !is_valid_ether_addr(mac))
++		return;
++	fw = kzalloc(sizeof(*fw), GFP_ATOMIC);
++	if (!fw)
++		return;
++	INIT_WORK(&fw->work, zx279133_fdb_work_fn);
++	fw->offload = offload;
++	ether_addr_copy(fw->mac, mac);
++	fw->port = port;
++	fw->add = add;
++	if (!queue_work(offload->fdb_wq, &fw->work))
++		kfree(fw);
++}
++
++static int zx279133_offload_switchdev_event(struct notifier_block *nb,
++					    unsigned long event, void *ptr)
++{
++	struct zx279133_flow_offload *offload =
++		container_of(nb, struct zx279133_flow_offload, switchdev_nb);
++	struct switchdev_notifier_fdb_info *fdb;
++	struct net_device *dev;
++	u16 port;
++
++	if (event != SWITCHDEV_FDB_ADD_TO_DEVICE &&
++	    event != SWITCHDEV_FDB_DEL_TO_DEVICE)
++		return NOTIFY_DONE;
++
++	dev = switchdev_notifier_info_to_dev(ptr);
++	port = zx279133_direct_port_of(offload->eth, dev);
++	if (!port)
++		return NOTIFY_DONE;
++
++	fdb = ptr;
++	if (!fdb->addr || !is_valid_ether_addr(fdb->addr))
++		return NOTIFY_DONE;
++
++	if (event == SWITCHDEV_FDB_ADD_TO_DEVICE)
++		zx279133_fdb_queue(offload, fdb->addr,
++				   fdb->is_local ? ZX279133_ROUTER_PPU_PORT : port,
++				   true);
++	else
++		zx279133_fdb_queue(offload, fdb->addr, port, false);
++
++	return NOTIFY_DONE;
++}
++
++static void zx279133_offload_sync_router_mac(struct zx279133_flow_offload *offload,
++					     struct net_device *dev)
++{
++	struct net_device *upper;
++	const u8 *mac;
++
++	/* Find active bridge master of any direct port, or fall back to port MAC. */
++	rcu_read_lock();
++	upper = netdev_master_upper_dev_get_rcu(dev);
++	mac = (upper && netif_is_bridge_master(upper)) ? upper->dev_addr : dev->dev_addr;
++	if (is_valid_ether_addr(mac)) {
++		if (offload->router_mac_valid &&
++		    !ether_addr_equal(offload->router_mac, mac))
++			zx279133_fdb_queue(offload, offload->router_mac,
++					   ZX279133_ROUTER_PPU_PORT, false);
++		ether_addr_copy(offload->router_mac, mac);
++		offload->router_mac_valid = true;
++		zx279133_fdb_queue(offload, mac, ZX279133_ROUTER_PPU_PORT, true);
++	}
++	rcu_read_unlock();
++}
++
++static int zx279133_offload_netdev_event(struct notifier_block *nb,
++					 unsigned long event, void *ptr)
++{
++	struct zx279133_flow_offload *offload =
++		container_of(nb, struct zx279133_flow_offload, netdev_nb);
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	struct zx279133_eth *eth = offload->eth;
++	u16 port;
++
++	if (!eth->port->direct)
++		return NOTIFY_DONE;
++
++	port = zx279133_direct_port_of(eth, dev);
++	if (port) {
++		switch (event) {
++		case NETDEV_UP:
++		case NETDEV_CHANGEADDR:
++		case NETDEV_CHANGEUPPER:
++			zx279133_fdb_queue(offload, dev->dev_addr,
++					   ZX279133_ROUTER_PPU_PORT, true);
++			zx279133_offload_sync_router_mac(offload, dev);
++			break;
++		case NETDEV_DOWN:
++			break;
++		}
++	} else if (netif_is_bridge_master(dev) &&
++		   (event == NETDEV_UP || event == NETDEV_CHANGEADDR)) {
++		struct net_device *master;
++
++		rcu_read_lock();
++		master = netdev_master_upper_dev_get_rcu(eth->ndev);
++		rcu_read_unlock();
++		if (master == dev)
++			zx279133_offload_sync_router_mac(offload, eth->ndev);
++	}
++
++	if (dev == rcu_access_pointer(eth->woe_ndev) &&
++	    event == NETDEV_CHANGEUPPER && READ_ONCE(eth->woe_vport) >= 16) {
++		bool wan = !netif_is_bridge_port(dev);
++
++		if (wan != READ_ONCE(eth->woe_wan_mode)) {
++			WRITE_ONCE(eth->woe_wan_mode, wan);
++			mutex_lock(&eth->datapath_lock);
++			if (eth->hardware_prepared)
++				zx279133_woe_vport_prepare(eth, eth->woe_vport, wan);
++			mutex_unlock(&eth->datapath_lock);
++			zx279133_flow_offload_reset(eth);
++		}
++	}
++
++	return NOTIFY_DONE;
++}
++
+ static void zx279133_flow_offload_cleanup(void *data)
+ {
+ 	struct zx279133_flow_offload *offload = data;
++	struct zx279133_flow_host *host, *next;
+ 
++	if (offload->notifiers_registered) {
++		unregister_netdevice_notifier(&offload->netdev_nb);
++		unregister_switchdev_notifier(&offload->switchdev_nb);
++		offload->notifiers_registered = false;
++	}
++	if (offload->fdb_wq) {
++		destroy_workqueue(offload->fdb_wq);
++		offload->fdb_wq = NULL;
++	}
+ 	zx279133_flow_entries_clear(offload, false);
++	mutex_lock(&offload->lock);
++	list_for_each_entry_safe(host, next, &offload->hosts, node)
++		zx279133_host_free(offload, host, false);
++	mutex_unlock(&offload->lock);
+ 	rhashtable_destroy(&offload->reply_flows);
+ 	rhashtable_destroy(&offload->key_flows);
+ 	offload->eth->flow_offload = NULL;
+@@ -1744,6 +2147,32 @@ int zx279133_flow_offload_init(struct zx279133_eth *eth)
+ 	}
+ 	INIT_LIST_HEAD(&offload->block_cb_list);
+ 	INIT_LIST_HEAD(&offload->hosts);
++	if (eth->port->direct) {
++		offload->fdb_wq = alloc_ordered_workqueue("zx279133-fdb", 0);
++		if (!offload->fdb_wq) {
++			rhashtable_destroy(&offload->reply_flows);
++			rhashtable_destroy(&offload->key_flows);
++			return -ENOMEM;
++		}
++		offload->switchdev_nb.notifier_call = zx279133_offload_switchdev_event;
++		offload->netdev_nb.notifier_call = zx279133_offload_netdev_event;
++		ret = register_switchdev_notifier(&offload->switchdev_nb);
++		if (ret) {
++			destroy_workqueue(offload->fdb_wq);
++			rhashtable_destroy(&offload->reply_flows);
++			rhashtable_destroy(&offload->key_flows);
++			return ret;
++		}
++		ret = register_netdevice_notifier(&offload->netdev_nb);
++		if (ret) {
++			unregister_switchdev_notifier(&offload->switchdev_nb);
++			destroy_workqueue(offload->fdb_wq);
++			rhashtable_destroy(&offload->reply_flows);
++			rhashtable_destroy(&offload->key_flows);
++			return ret;
++		}
++		offload->notifiers_registered = true;
++	}
+ 	eth->flow_offload = offload;
+ 
+ 	ret = devm_add_action_or_reset(eth->dev,
+diff --git a/drivers/net/ethernet/zte/zx279133-woe.c b/drivers/net/ethernet/zte/zx279133-woe.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..59cd9158b6bfef13db9237b313dadb69a952a80c
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -0,0 +1,2340 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/bitfield.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/dma-direct.h>
++#include <linux/dma-mapping.h>
++#include <linux/etherdevice.h>
++#include <linux/hash.h>
++#include <linux/if_ether.h>
++#include <linux/interrupt.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++#include <linux/list.h>
++#include <linux/ip.h>
++#include <net/ip.h>
++#include <net/checksum.h>
++#include <linux/module.h>
++#include <linux/netdevice.h>
++#include <linux/of.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/soc/zte/zx279133-woe.h>
++#include <linux/spinlock.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++
++#include "zx279133.h"
++
++#define ZX279133_WOE_RING			2U
++#define ZX279133_WOE_BAND			1U
++
++#define ZX279133_WOE_RX_MAP_BITS		11
++#define ZX279133_WOE_RX_MAP_SIZE		BIT(ZX279133_WOE_RX_MAP_BITS)
++#define ZX279133_WOE_SDT103_STAS		150
++#define ZX279133_WOE_SDT110_LRU_MAX		64
++#define ZX279133_WOE_BA_SLOT_BYTES		372736U
++#define ZX279133_WOE_BA_BYTES			(2U * ZX279133_WOE_BA_SLOT_BYTES)
++#define ZX279133_WOE_BA_AMSDU_LIMIT		177U
++
++#define ZX279133_WOE_TX_BP_ENTRIES		4096U
++#define ZX279133_WOE_TX_BP_CHUNKS		4U
++#define ZX279133_WOE_TX_BP_CHUNK_SZ		SZ_2M
++#define ZX279133_WOE_TX_BP_BUF_SZ		2048U
++#define ZX279133_WOE_TX_BP_PER_CHUNK		(ZX279133_WOE_TX_BP_CHUNK_SZ / \
++						 ZX279133_WOE_TX_BP_BUF_SZ)
++#define ZX279133_WOE_TX_BP_COUNT		(ZX279133_WOE_TX_BP_ENTRIES - 1U)
++#define ZX279133_WOE_TXWI_STRIDE		128U
++#define ZX279133_WOE_EG_REPORT_STRIDE		8U
++
++#define ZX279133_WOE_REG_GLOBAL			528384U
++#define ZX279133_WOE_REG_TX_BELL		528402U
++#define ZX279133_WOE_REG_TX_RWP_EN		528412U
++#define ZX279133_WOE_REG_TXWI_BASE		528638U
++#define ZX279133_WOE_REG_TXWI_WR		528639U
++#define ZX279133_WOE_REG_TXWI_RD		528640U
++#define ZX279133_WOE_REG_TXWI_DEPTH		528641U
++#define ZX279133_WOE_REG_TOKEN_BASE		528614U
++#define ZX279133_WOE_REG_TOKEN_WR		528615U
++#define ZX279133_WOE_REG_TOKEN_RD		528616U
++#define ZX279133_WOE_REG_TOKEN_DEPTH		528617U
++#define ZX279133_WOE_REG_CPUDMAD_BASE		528670U
++#define ZX279133_WOE_REG_CPUDMAD_WR		528671U
++#define ZX279133_WOE_REG_CPUDMAD_RD		528672U
++#define ZX279133_WOE_REG_CPUDMAD_DEPTH		528673U
++#define ZX279133_WOE_REG_TXDMAD_BASE		528697U
++#define ZX279133_WOE_REG_TXDMAD_WR		528698U
++#define ZX279133_WOE_REG_TXDMAD_RD		528699U
++#define ZX279133_WOE_REG_TXDMAD_DEPTH		528700U
++#define ZX279133_WOE_REG_TX_EN			528853U
++#define ZX279133_WOE_REG_CPUDMAD_MAP		529029U
++#define ZX279133_WOE_REG_EG_REPORT_BASE		529152U
++#define ZX279133_WOE_REG_EG_REPORT_WR		529153U
++#define ZX279133_WOE_REG_EG_REPORT_RD		529154U
++#define ZX279133_WOE_REG_EG_REPORT_DEPTH	529155U
++#define ZX279133_WOE_REG_EG_REPORT_TH		529156U
++
++#define ZX279133_WOE_REG_BP_DEPTH		655633U
++#define ZX279133_WOE_REG_BP_BASE		655636U
++#define ZX279133_WOE_REG_BP_WR			655642U
++#define ZX279133_WOE_REG_BP_RD			655645U
++
++#define ZX279133_WOE_REG_RX_WRP_RING_EN		529406U
++#define ZX279133_WOE_REG_RX_ENABLE		529408U
++#define ZX279133_WOE_REG_RX_SER			529409U
++#define ZX279133_WOE_REG_RXDMAD_CFG		529410U
++#define ZX279133_WOE_REG_RXD_CFG		529411U
++#define ZX279133_WOE_REG_RX_PCIE_RD_EN		529420U
++#define ZX279133_WOE_REG_RX_WRP_TIMER		529424U
++#define ZX279133_WOE_REG_RX_LS_CFG		529425U
++#define ZX279133_WOE_REG_RX_SDP0_CFG		529426U
++#define ZX279133_WOE_REG_RX_IRQ			529427U
++#define ZX279133_WOE_REG_RX_PCIE_BASE		529495U
++#define ZX279133_WOE_REG_RX_DEPTH		529511U
++#define ZX279133_WOE_REG_RX_WR			529534U
++#define ZX279133_WOE_REG_RX_RD			529535U
++#define ZX279133_WOE_REG_RX_BASE		529580U
++
++#define ZX279133_WOE_REG_REORDER_GATE		46U
++#define ZX279133_WOE_REG_REORDER_EN		0x6001U
++#define ZX279133_WOE_REG_REORDER_IND_CMD	0x6004U
++#define ZX279133_WOE_REG_REORDER_IND_STA	0x6005U
++#define ZX279133_WOE_REG_REORDER_IND_DATA0	0x6006U
++#define ZX279133_WOE_REG_REORDER_IND_DATA1	0x6007U
++#define ZX279133_WOE_REG_REORDER_BA_CMD		0x600eU
++#define ZX279133_WOE_REG_REORDER_BA_BUSY	0x600fU
++
++#define ZX279133_WOE_IDM_Q16_17_CNT		(4U * 57U)
++#define ZX279133_WOE_IDM_RLS3_CNT		0x0f8U
++#define ZX279133_WOE_IDM_RLS3_ACK		0x07cU
++#define ZX279133_WOE_IDM_RLS3_ENTRIES		((ZX279133_IDM_FREE_RING4 - \
++						  ZX279133_IDM_FREE_RING3) / 4U)
++#define ZX279133_WOE_IDM_IRQ_MASK		(BIT(16) | BIT(17))
++#define ZX279133_WOE_RLS_IRQ_BIT		BIT(25)
++
++#define ZX279133_MT_DMA_CTL_SD_LEN0		GENMASK(29, 16)
++
++struct zx279133_woe_desc {
++	__le32 buf0;
++	__le32 ctrl;
++	__le32 buf1;
++	__le32 info;
++} __packed;
++
++struct zx279133_woe_rx_map_entry {
++	u32 key;
++	dma_addr_t dma;
++	void *buf;
++	bool used;
++};
++
++struct zx279133_woe_sa_entry {
++	struct list_head lru;
++	u8 mac[ETH_ALEN];
++	u8 zblock;
++	u8 zcell;
++	u8 zaddr;
++	bool valid;
++};
++
++struct zx279133_woe_learn_item {
++	struct work_struct work;
++	struct zx279133_woe *woe;
++	u8 mac[ETH_ALEN];
++};
++
++struct zx279133_woe_handle {
++	struct zx279133_woe *woe;
++};
++
++struct zx279133_woe {
++	struct zx279133_eth *eth;
++	struct mutex lock;
++	bool attached;
++	bool datapath_held;
++	bool rx_active;
++	bool ser_paused;
++	bool irqs_requested;
++
++	struct zx279133_woe_attach_cfg cfg;
++	struct zx279133_woe_handle handle;
++
++	/* TX hardware resources */
++	__be32 *bp_ring;
++	dma_addr_t bp_ring_dma;
++	void *bp_chunks[ZX279133_WOE_TX_BP_CHUNKS];
++	dma_addr_t bp_chunk_dma[ZX279133_WOE_TX_BP_CHUNKS];
++	__be16 *token_ring;
++	dma_addr_t token_ring_dma;
++	void *txwi_ring;
++	dma_addr_t txwi_ring_dma;
++	void *cpu_dmad_va;
++	dma_addr_t cpu_dmad_dma;
++	u8 *eg_report_va;
++	dma_addr_t eg_report_dma;
++
++	spinlock_t tx_reclaim_lock;
++	u32 bp_wr;
++	u32 token_wr;
++	u32 eg_seen;
++	u32 eg_rd;
++	u32 last_payload;
++	u32 tx_payload[ZX279133_WOE_TX_TOKEN_COUNT];
++	u16 tx_slot[ZX279133_WOE_TX_TOKEN_COUNT];
++	DECLARE_BITMAP(tx_slot_done, ZX279133_WOE_TX_TOKEN_COUNT);
++
++	/* RX & IDM datapath */
++	struct net_device *napi_ndev;
++	struct napi_struct buf_rls_napi;
++	struct napi_struct idm_napi;
++	u32 rls_cursor;
++	u32 rx_head;
++	u32 rx_dma_len;
++	u32 rx_poll_ticks;
++	u32 origin_reason[256];
++	u32 reorder_origins;
++	u32 reorder_returned, reorder_delivered, reorder_deferred;
++	u32 reorder_bad, reorder_missed;
++	u32 reorder_status[16];
++	spinlock_t rx_ring_lock;
++	struct zx279133_woe_rx_map_entry rx_buf_map[ZX279133_WOE_RX_MAP_SIZE];
++
++	/* HW BA window 0 */
++	void *ba_mem;
++	dma_addr_t ba_dma;
++	u32 ba_old_base[2];
++	u32 ba_old_gate;
++	u32 ba_old_en;
++	bool ba_active;
++	u16 ba_wcid;
++	u8 ba_tid;
++
++	/* VIF / STA / SA table state */
++	u8 vif_mac[ETH_ALEN];
++	u8 vif_bss_idx;
++	bool vif_bound;
++	bool sta_mode;
++
++	u16 sta_wcid;
++	u8 sta_bss_idx;
++	u16 sta_tid_base;
++	bool sta_bound;
++	u8 peer_mac[ETH_ALEN];
++	u32 peer_txwi[19];
++	u32 latched_txwi[19];
++	bool tx_started;
++	DECLARE_BITMAP(tid_slots_used, ZX279133_WOE_SDT103_STAS);
++
++	struct workqueue_struct *learn_wq;
++	struct list_head sa_lru;
++	unsigned int sa_count;
++	u8 sa_zblock;
++	u8 sa_zcell;
++	u8 sa_zaddr;
++	bool sa_zcam_active;
++
++	/* Diagnostics */
++	struct dentry *debugfs;
++	atomic64_t stat_rls_irq;
++	atomic64_t stat_rls_bufs;
++	atomic64_t stat_rls_misses;
++	atomic64_t stat_idm_irq;
++	atomic64_t stat_idm_origin;
++	atomic64_t stat_idm_origin_oom;
++	atomic64_t stat_idm_trap_skb;
++	atomic64_t stat_sa_learns;
++	atomic64_t stat_tx_free;
++};
++
++static DEFINE_MUTEX(zx279133_woe_global_lock);
++static struct zx279133_woe *g_zx279133_woe;
++
++static inline u32 woe_rd(struct zx279133_woe *woe, u32 word)
++{
++	return readl(woe->eth->base + 4U * word);
++}
++
++static inline void woe_wr(struct zx279133_woe *woe, u32 word, u32 val)
++{
++	writel(val, woe->eth->base + 4U * word);
++}
++
++static inline void woe_rmw(struct zx279133_woe *woe, u32 word, u32 mask,
++			   u32 val)
++{
++	u32 v = woe_rd(woe, word);
++
++	woe_wr(woe, word, (v & ~mask) | (val & mask));
++}
++
++static int woe_rx_map_insert_locked(struct zx279133_woe *woe, dma_addr_t dma,
++				    void *buf)
++{
++	u32 key = lower_32_bits(dma);
++	unsigned int slot = hash_32(key, ZX279133_WOE_RX_MAP_BITS);
++	unsigned int i;
++
++	for (i = 0; i < ZX279133_WOE_RX_MAP_SIZE; i++) {
++		struct zx279133_woe_rx_map_entry *e = &woe->rx_buf_map[slot];
++
++		if (!e->used || e->key == key) {
++			e->key = key;
++			e->dma = dma;
++			e->buf = buf;
++			e->used = true;
++			return 0;
++		}
++		slot = (slot + 1U) & (ZX279133_WOE_RX_MAP_SIZE - 1U);
++	}
++	return -ENOSPC;
++}
++
++static struct zx279133_woe_rx_map_entry *
++woe_rx_map_find_locked(struct zx279133_woe *woe, u32 key)
++{
++	unsigned int slot = hash_32(key, ZX279133_WOE_RX_MAP_BITS);
++	unsigned int i;
++
++	for (i = 0; i < ZX279133_WOE_RX_MAP_SIZE; i++) {
++		struct zx279133_woe_rx_map_entry *e = &woe->rx_buf_map[slot];
++
++		if (!e->used)
++			return NULL;
++		if (e->key == key)
++			return e;
++		slot = (slot + 1U) & (ZX279133_WOE_RX_MAP_SIZE - 1U);
++	}
++	return NULL;
++}
++
++static void woe_rx_map_remove_locked(struct zx279133_woe *woe,
++				     struct zx279133_woe_rx_map_entry *rm)
++{
++	unsigned int slot = rm - woe->rx_buf_map;
++	unsigned int next = slot;
++
++	rm->used = false;
++	rm->buf = NULL;
++	rm->dma = 0;
++	rm->key = 0;
++
++	/* Rehash subsequent probe chain so lookup stops correctly at holes. */
++	for (;;) {
++		struct zx279133_woe_rx_map_entry *cur;
++		unsigned int home;
++
++		next = (next + 1U) & (ZX279133_WOE_RX_MAP_SIZE - 1U);
++		cur = &woe->rx_buf_map[next];
++		if (!cur->used)
++			break;
++		home = hash_32(cur->key, ZX279133_WOE_RX_MAP_BITS);
++		if (next == home)
++			continue;
++		if ((next > slot && (home <= slot || home > next)) ||
++		    (next < slot && (home <= slot && home > next))) {
++			woe->rx_buf_map[slot] = *cur;
++			cur->used = false;
++			cur->buf = NULL;
++			cur->dma = 0;
++			cur->key = 0;
++			slot = next;
++		}
++	}
++}
++
++static void woe_rx_post_desc_locked(struct zx279133_woe *woe, dma_addr_t dma)
++{
++	struct zx279133_woe_desc *d =
++		(struct zx279133_woe_desc *)woe->cfg.rx_desc_va + woe->rx_head;
++
++	WRITE_ONCE(d->buf0, cpu_to_le32(lower_32_bits(dma)));
++	WRITE_ONCE(d->buf1, 0);
++	WRITE_ONCE(d->ctrl,
++		   cpu_to_le32(FIELD_PREP(ZX279133_MT_DMA_CTL_SD_LEN0,
++					  woe->rx_dma_len)));
++	WRITE_ONCE(d->info, 0);
++	woe->rx_head = (woe->rx_head + 1U) % woe->cfg.rx_ndesc;
++}
++
++static int woe_ba_ready(struct zx279133_woe *woe)
++{
++	u32 v;
++
++	return readl_poll_timeout(woe->eth->base +
++				  4U * ZX279133_WOE_REG_REORDER_IND_STA,
++				  v, v & 1U, 1, 2000);
++}
++
++static int woe_ba_idle(struct zx279133_woe *woe)
++{
++	u32 v;
++
++	return readl_poll_timeout(woe->eth->base +
++				  4U * ZX279133_WOE_REG_REORDER_BA_CMD,
++				  v, !(v & BIT(31)), 2, 5000);
++}
++
++static int woe_ba_rw_base(struct zx279133_woe *woe, unsigned int slot,
++			  bool write, u32 *val)
++{
++	int ret = woe_ba_ready(woe);
++
++	if (ret)
++		return ret;
++	woe_wr(woe, ZX279133_WOE_REG_REORDER_IND_CMD,
++	       (write ? 0 : BIT(17)) | (4U << 14) | slot);
++	ret = woe_ba_ready(woe);
++	if (!ret) {
++		if (write)
++			woe_wr(woe, ZX279133_WOE_REG_REORDER_IND_DATA0, *val);
++		else
++			*val = woe_rd(woe, ZX279133_WOE_REG_REORDER_IND_DATA0);
++	}
++	return ret;
++}
++
++static int woe_ba_hw_setup(struct zx279133_woe *woe, u16 ssn, u16 buf_size)
++{
++	u32 win_log = clamp_t(u32, ilog2(max_t(u16, buf_size, 8)), 3U, 8U) - 3U;
++	u32 ctx[2];
++	int i, ret;
++
++	if (!woe->ba_mem)
++		return -ENOMEM;
++
++	memset(woe->ba_mem, 0, ZX279133_WOE_BA_BYTES);
++	dma_wmb();
++
++	woe->ba_old_gate = woe_rd(woe, ZX279133_WOE_REG_REORDER_GATE);
++	woe->ba_old_en = woe_rd(woe, ZX279133_WOE_REG_REORDER_EN);
++	woe_wr(woe, ZX279133_WOE_REG_REORDER_GATE, woe->ba_old_gate & ~BIT(3));
++
++	ret = woe_ba_idle(woe);
++	if (ret)
++		goto err_restore_gate;
++
++	for (i = 0; i < 2; i++) {
++		u32 base = lower_32_bits(woe->ba_dma +
++					 i * ZX279133_WOE_BA_SLOT_BYTES);
++		u32 rd;
++
++		ret = woe_ba_rw_base(woe, i, false, &woe->ba_old_base[i]);
++		if (ret)
++			goto err_restore_bases;
++		ret = woe_ba_rw_base(woe, i, true, &base);
++		if (!ret)
++			ret = woe_ba_rw_base(woe, i, false, &rd);
++		if (ret || rd != base) {
++			ret = ret ?: -EIO;
++			goto err_restore_bases;
++		}
++	}
++
++	woe_wr(woe, ZX279133_WOE_REG_REORDER_EN, woe->ba_old_en | 1U);
++	woe_wr(woe, ZX279133_WOE_REG_REORDER_BA_CMD,
++	       BIT(31) | (ZX279133_WOE_BA_AMSDU_LIMIT << 15) |
++	       (win_log << 12) | (ssn & 0xfffU));
++	ret = woe_ba_idle(woe);
++	if (ret)
++		goto err_restore_en;
++
++	ret = woe_ba_ready(woe);
++	if (!ret) {
++		woe_wr(woe, ZX279133_WOE_REG_REORDER_IND_CMD, BIT(17));
++		ret = woe_ba_ready(woe);
++	}
++	if (!ret) {
++		ctx[0] = woe_rd(woe, ZX279133_WOE_REG_REORDER_IND_DATA0);
++		ctx[1] = woe_rd(woe, ZX279133_WOE_REG_REORDER_IND_DATA1);
++		if (!(ctx[1] & BIT(2)))
++			ret = -EIO;
++	}
++	if (!ret)
++		return 0;
++
++	woe_wr(woe, ZX279133_WOE_REG_REORDER_BA_CMD, BIT(31) | BIT(24));
++	woe_ba_idle(woe);
++err_restore_en:
++	woe_wr(woe, ZX279133_WOE_REG_REORDER_EN, woe->ba_old_en);
++err_restore_bases:
++	for (i = 0; i < 2; i++)
++		woe_ba_rw_base(woe, i, true, &woe->ba_old_base[i]);
++err_restore_gate:
++	woe_wr(woe, ZX279133_WOE_REG_REORDER_GATE, woe->ba_old_gate);
++	return ret;
++}
++
++static void woe_ba_hw_teardown(struct zx279133_woe *woe)
++{
++	u32 val;
++	int i;
++
++	if (!woe->ba_active)
++		return;
++	if (!woe_ba_idle(woe)) {
++		woe_wr(woe, ZX279133_WOE_REG_REORDER_BA_CMD,
++		       BIT(31) | BIT(24));
++		woe_ba_idle(woe);
++	}
++	readl_poll_timeout(woe->eth->base +
++			   4U * ZX279133_WOE_REG_REORDER_BA_BUSY,
++			   val, !val, 2, 5000);
++	woe_wr(woe, ZX279133_WOE_REG_REORDER_EN, woe->ba_old_en);
++	for (i = 0; i < 2; i++)
++		woe_ba_rw_base(woe, i, true, &woe->ba_old_base[i]);
++	woe_wr(woe, ZX279133_WOE_REG_REORDER_GATE, woe->ba_old_gate);
++	woe->ba_active = false;
++}
++
++static int woe_sdt103_write(struct zx279133_woe *woe, u16 idx, bool present,
++			    bool ba_en)
++{
++	u32 block = 27428U + idx / 2U;
++	unsigned int word = 2U * (idx & 1U);
++	u32 row[4] = {};
++	int ret;
++
++	ret = zx279133_eram_read(woe->eth, block, row);
++	if (ret)
++		return ret;
++	if (present) {
++		row[word] = (435U << 13) | 0xc0000000U;
++		row[word + 1] = 0x00800180U |
++			(ba_en ? (BIT(18) | (ZX279133_WOE_BA_AMSDU_LIMIT << 10)) :
++				 0U);
++	} else {
++		row[word] = 0;
++		row[word + 1] = 0;
++	}
++	return zx279133_eram_write(woe->eth, block, row);
++}
++
++static int woe_sdt101_write(struct zx279133_woe *woe, bool present, u16 wcid,
++			    u16 tid_base, u8 bss_idx)
++{
++	u32 block = 27379U + (ZX279133_WOE_VPORT - 16U);
++	u32 row[4] = {};
++
++	if (present) {
++		row[1] = (u32)tid_base << 16;
++		row[2] = (16U << 1) | (50U << 6) | ((u32)wcid << 21);
++		/* SDT101 hif_txd asks PPE to prepend the hardware TXD. */
++		row[3] = BIT(31) | BIT(30) | BIT(28) | BIT(27) | BIT(21) |
++			 (bss_idx & 0xffU);
++	}
++	return zx279133_eram_write(woe->eth, block, row);
++}
++
++static int woe_sdt110_write_ap(struct zx279133_woe *woe, const u8 *mac,
++			       u16 wcid, u16 tid_base, u8 bss_idx)
++{
++	u32 row[8] = {};
++	u8 *raw = (u8 *)row;
++	u8 old_b, old_c, old_a;
++	bool had_old = woe->sa_zcam_active;
++	int ret;
++
++	raw[18] = bss_idx;
++	put_unaligned_le16(tid_base, raw + 19);
++	raw[21] = ZX279133_WOE_VPORT << 2;
++	put_unaligned_le16(wcid, raw + 22);
++
++	old_b = woe->sa_zblock;
++	old_c = woe->sa_zcell;
++	old_a = woe->sa_zaddr;
++	if (had_old) {
++		zx279133_offload_sdt110_clear(woe->eth, old_b, old_c, old_a);
++		woe->sa_zcam_active = false;
++	}
++	ret = zx279133_offload_sdt110_alloc(woe->eth, mac, &woe->sa_zblock,
++					    &woe->sa_zcell, &woe->sa_zaddr,
++					    row);
++	if (!ret)
++		woe->sa_zcam_active = true;
++	return ret;
++}
++
++static void woe_sdt110_learn_flush(struct zx279133_woe *woe)
++{
++	struct zx279133_woe_sa_entry *sa, *tmp;
++
++	list_for_each_entry_safe(sa, tmp, &woe->sa_lru, lru) {
++		if (sa->valid)
++			zx279133_offload_sdt110_clear(woe->eth, sa->zblock,
++						      sa->zcell, sa->zaddr);
++		list_del(&sa->lru);
++		kfree(sa);
++	}
++	woe->sa_count = 0;
++}
++
++static void woe_sdt110_learn_work_fn(struct work_struct *work)
++{
++	struct zx279133_woe_learn_item *item =
++		container_of(work, struct zx279133_woe_learn_item, work);
++	struct zx279133_woe *woe = item->woe;
++	struct zx279133_woe_sa_entry *sa;
++	u32 row[8] = {};
++	u8 *raw;
++
++	mutex_lock(&woe->lock);
++	if (!woe->attached || !woe->sta_bound)
++		goto out;
++	if (ether_addr_equal(item->mac, woe->peer_mac))
++		goto out;
++
++	list_for_each_entry(sa, &woe->sa_lru, lru) {
++		if (ether_addr_equal(sa->mac, item->mac)) {
++			list_move(&sa->lru, &woe->sa_lru);
++			goto out;
++		}
++	}
++
++	if (woe->sa_count >= ZX279133_WOE_SDT110_LRU_MAX) {
++		sa = list_last_entry(&woe->sa_lru, struct zx279133_woe_sa_entry,
++				     lru);
++		if (sa->valid)
++			zx279133_offload_sdt110_clear(woe->eth, sa->zblock,
++						      sa->zcell, sa->zaddr);
++		list_del(&sa->lru);
++		kfree(sa);
++		woe->sa_count--;
++	}
++
++	sa = kzalloc(sizeof(*sa), GFP_KERNEL);
++	if (!sa)
++		goto out;
++
++	raw = (u8 *)row;
++	raw[18] = woe->sta_bss_idx;
++	put_unaligned_le16(woe->sta_tid_base, raw + 19);
++	raw[21] = ZX279133_WOE_VPORT << 2;
++	put_unaligned_le16(woe->sta_wcid, raw + 22);
++
++	ether_addr_copy(sa->mac, item->mac);
++	if (!zx279133_offload_sdt110_alloc(woe->eth, sa->mac, &sa->zblock,
++					   &sa->zcell, &sa->zaddr, row)) {
++		sa->valid = true;
++		list_add(&sa->lru, &woe->sa_lru);
++		woe->sa_count++;
++		atomic64_inc(&woe->stat_sa_learns);
++	} else {
++		kfree(sa);
++	}
++out:
++	mutex_unlock(&woe->lock);
++	kfree(item);
++}
++
++static void woe_queue_sa_learn(struct zx279133_woe *woe, const u8 *mac)
++{
++	struct zx279133_woe_learn_item *item;
++
++	if (!woe->learn_wq || !mac || !is_valid_ether_addr(mac))
++		return;
++	item = kzalloc(sizeof(*item), GFP_ATOMIC);
++	if (!item)
++		return;
++	INIT_WORK(&item->work, woe_sdt110_learn_work_fn);
++	item->woe = woe;
++	ether_addr_copy(item->mac, mac);
++	if (!queue_work(woe->learn_wq, &item->work))
++		kfree(item);
++}
++
++static int woe_tx_hw_program(struct zx279133_woe *woe)
++{
++	static const struct {
++		u32 word;
++		u32 mask;
++		u32 val;
++	} eg_settings[] = {
++		{ 101U, 3U << 8, 1U << 8 },
++		{ 9083U, 3U << 4, 1U << 4 },
++		{ ZX279133_WOE_REG_TX_RWP_EN, 63U, 0U },
++		{ 528848U, 63U, 0U },
++		{ 528787U, U32_MAX, 1U },
++		{ 528802U, U32_MAX, 50U },
++		{ 529248U, BIT(3), BIT(3) },
++		{ 528951U, 0x1ffU << 18, 393U << 18 },
++		{ 528413U, BIT(16) | 15U, 0xbU },
++		{ 528432U, 127U, 16U },
++		{ 528433U, 255U, 76U },
++		{ 528434U, 63U, 16U },
++		{ 529027U, 31U, 2U },
++		{ 529033U, U32_MAX, 321U },
++		{ 529039U, U32_MAX, 221U },
++		{ 529160U, 3U << 4, 1U << 4 },
++		{ 529169U, U32_MAX, 221U },
++		{ 528449U, U32_MAX, BIT(31) },
++		{ 528456U, U32_MAX, 0x10080U },
++		{ 528457U, U32_MAX, 0x1000001U },
++		{ 528464U, U32_MAX, 1U },
++		{ 528481U, U32_MAX, 0x4c4048U },
++		{ 528497U, 0xfe000000U, 0x60U << 25 },
++		{ 528498U, 0xfe000000U, 0x40U << 25 },
++		{ 528499U, 0xfe000000U, 0U },
++		{ 528500U, 0xfe000000U, 0U },
++		{ 528560U, U32_MAX, 0xa801U },
++		{ 528561U, U32_MAX, 0x4401U },
++		{ 528562U, U32_MAX, 0U },
++		{ 528563U, U32_MAX, 0U },
++		{ 528576U, U32_MAX, 0x801U },
++		{ 528577U, U32_MAX, 0x2801U },
++	};
++	unsigned int i;
++
++	woe_rmw(woe, ZX279133_WOE_REG_BP_DEPTH, GENMASK(31, 21), 0U);
++	woe_wr(woe, ZX279133_WOE_REG_BP_BASE, lower_32_bits(woe->bp_ring_dma));
++	woe->bp_wr = ZX279133_WOE_TX_BP_COUNT - 1U;
++	woe_wr(woe, ZX279133_WOE_REG_BP_WR, woe->bp_wr);
++
++	woe_wr(woe, ZX279133_WOE_REG_TOKEN_BASE,
++	       lower_32_bits(woe->token_ring_dma));
++	woe_wr(woe, ZX279133_WOE_REG_TOKEN_DEPTH, ZX279133_WOE_TX_TOKEN_COUNT);
++	woe->token_wr = ZX279133_WOE_TX_TOKEN_COUNT - 1U;
++	woe_wr(woe, ZX279133_WOE_REG_TOKEN_WR, woe->token_wr);
++
++	woe_wr(woe, ZX279133_WOE_REG_TXWI_BASE,
++	       lower_32_bits(woe->txwi_ring_dma));
++	woe_wr(woe, ZX279133_WOE_REG_TXWI_DEPTH, ZX279133_WOE_TX_TOKEN_COUNT);
++
++	woe_wr(woe, ZX279133_WOE_REG_CPUDMAD_BASE,
++	       lower_32_bits(woe->cpu_dmad_dma));
++	woe_wr(woe, ZX279133_WOE_REG_CPUDMAD_WR,
++	       woe_rd(woe, ZX279133_WOE_REG_CPUDMAD_RD));
++	woe_wr(woe, ZX279133_WOE_REG_CPUDMAD_DEPTH, woe->cfg.tx_ndesc);
++	woe_rmw(woe, ZX279133_WOE_REG_CPUDMAD_MAP, 7U << 3,
++		ZX279133_WOE_RING << 3);
++
++	woe_wr(woe, ZX279133_WOE_REG_TXDMAD_BASE,
++	       lower_32_bits(woe->cfg.tx_desc_dma));
++	woe_wr(woe, ZX279133_WOE_REG_TXDMAD_DEPTH, woe->cfg.tx_ndesc);
++
++	woe_wr(woe, ZX279133_WOE_REG_EG_REPORT_BASE,
++	       lower_32_bits(woe->eg_report_dma));
++	woe_wr(woe, ZX279133_WOE_REG_EG_REPORT_DEPTH,
++	       ZX279133_WOE_TX_TOKEN_COUNT);
++	woe_wr(woe, ZX279133_WOE_REG_EG_REPORT_TH, 64U);
++
++	woe_wr(woe, ZX279133_WOE_REG_TX_BELL, woe->cfg.tx_cpu_idx_phys);
++
++	for (i = 0; i < ARRAY_SIZE(eg_settings); i++)
++		woe_rmw(woe, eg_settings[i].word, eg_settings[i].mask,
++			eg_settings[i].val);
++
++	woe_rmw(woe, ZX279133_WOE_REG_TX_EN, GENMASK(14, 0),
++		BIT(13) | BIT(2));
++	/* The merged CPU descriptor path must serve authentication before a
++	 * real peer exists. Keep its external input queue off until a
++	 * routed flow supplies a live, associated station.
++	 */
++	woe->tx_started = false;
++	woe_rmw(woe, ZX279133_WOE_REG_GLOBAL, 5U, 5U);
++	return (woe_rd(woe, ZX279133_WOE_REG_GLOBAL) & 5U) == 5U ? 0 : -EIO;
++}
++
++int zx279133_woe_tx_admit(struct zx279133_eth *eth)
++{
++	struct zx279133_woe *woe = eth->woe;
++	unsigned int i;
++	int ret = -EAGAIN;
++
++	if (!woe)
++		return -EOPNOTSUPP;
++	mutex_lock(&woe->lock);
++	if (!woe->attached || !woe->vif_bound || !woe->sta_bound || woe->ser_paused)
++		goto out;
++	if (woe->tx_started) {
++		ret = memcmp(woe->latched_txwi, woe->peer_txwi,
++			     sizeof(woe->latched_txwi)) ? -EAGAIN : 0;
++		goto out;
++	}
++	for (i = 0; i < ARRAY_SIZE(woe->peer_txwi); i++)
++		if (woe_rd(woe, 528448U + i) != woe->peer_txwi[i])
++			goto out;
++	/* Global TX serves the host during association. Its rising edge latches
++	 * the TXWI template and resets PPE-private ring cursors. It is safe
++	 * to refresh once, before admitting the first PPE packet. The mt76
++	 * producer must stay idle while the merged transport is gated.
++	 */
++	if (!woe->cfg.pause_tx(woe->cfg.tx_priv))
++		goto out;
++	if (woe_rd(woe, ZX279133_WOE_REG_CPUDMAD_WR) !=
++	    woe_rd(woe, ZX279133_WOE_REG_CPUDMAD_RD) ||
++	    woe_rd(woe, ZX279133_WOE_REG_TXDMAD_WR) !=
++	    readl(woe->cfg.tx_dma_idx_reg) ||
++	    woe_rd(woe, ZX279133_WOE_REG_TOKEN_RD) ||
++	    woe_rd(woe, ZX279133_WOE_REG_EG_REPORT_WR) ||
++	    woe_rd(woe, ZX279133_WOE_REG_EG_REPORT_RD) || woe->eg_seen) {
++		woe->cfg.resume_tx(woe->cfg.tx_priv, false);
++		goto out;
++	}
++	woe_rmw(woe, ZX279133_WOE_REG_GLOBAL, BIT(0), 0);
++	woe_rd(woe, ZX279133_WOE_REG_GLOBAL);
++	/* The CPU ring is drained. Its former producer index would replay
++	 * every old descriptor from zero when the engine restarts.
++	 */
++	woe_wr(woe, ZX279133_WOE_REG_CPUDMAD_WR, 0);
++	woe_rd(woe, ZX279133_WOE_REG_CPUDMAD_WR);
++	udelay(5);
++	woe_rmw(woe, ZX279133_WOE_REG_GLOBAL, BIT(0), BIT(0));
++	woe_rd(woe, ZX279133_WOE_REG_GLOBAL);
++	woe_rmw(woe, ZX279133_WOE_REG_TX_EN, BIT(8), BIT(8));
++	woe->cfg.resume_tx(woe->cfg.tx_priv, true);
++	if (!(woe_rd(woe, ZX279133_WOE_REG_GLOBAL) & BIT(0)))
++		goto out;
++	memcpy(woe->latched_txwi, woe->peer_txwi, sizeof(woe->latched_txwi));
++	woe->tx_started = true;
++	ret = 0;
++out:
++	mutex_unlock(&woe->lock);
++	return ret;
++}
++
++static void woe_rx_hw_program(struct zx279133_woe *woe, u32 init_head)
++{
++	woe_rmw(woe, 8965U, GENMASK(5, 0), ZX279133_WOE_VPORT);
++	woe_rmw(woe, ZX279133_WOE_REG_RX_LS_CFG, 0x80001fffU,
++		BIT(31) | (30U << 8) | 1U);
++	woe_rmw(woe, ZX279133_WOE_REG_RX_SDP0_CFG, 0x80001fffU, BIT(31));
++	woe_rmw(woe, ZX279133_WOE_REG_RXDMAD_CFG, GENMASK(18, 0),
++		(16U << 10) | (80U << 1) | 1U);
++	woe_rmw(woe, ZX279133_WOE_REG_RXD_CFG, 0xffffU, (80U << 8) | 16U);
++	woe_rmw(woe, 529251U, BIT(1), 0U);
++	woe_rmw(woe, 9083U, 3U << 4, 1U << 4);
++	woe_rmw(woe, 0xa0004U, GENMASK(23, 0), 1U);
++
++	woe->rx_head = init_head;
++	woe_wr(woe, ZX279133_WOE_REG_RX_BASE, lower_32_bits(woe->cfg.rx_desc_dma));
++	woe_wr(woe, ZX279133_WOE_REG_RX_DEPTH, woe->cfg.rx_ndesc);
++	woe_wr(woe, ZX279133_WOE_REG_RX_PCIE_BASE, woe->cfg.rx_dma_idx_phys);
++
++	/* Host CPU replenishes MT_RXQ_BAND1 descriptors before updating cpu_idx. */
++	woe_rmw(woe, ZX279133_WOE_REG_RX_PCIE_RD_EN, BIT(ZX279133_WOE_RING), 0U);
++	woe_wr(woe, ZX279133_WOE_REG_RX_WRP_TIMER,
++	       BIT(31) | clamp_t(u32, woe->rx_poll_ticks, 1U, 0x7fffffffU));
++	woe_rmw(woe, ZX279133_WOE_REG_RX_WRP_RING_EN, BIT(ZX279133_WOE_RING),
++		BIT(ZX279133_WOE_RING));
++	woe_rmw(woe, ZX279133_WOE_REG_RX_ENABLE, BIT(ZX279133_WOE_RING),
++		BIT(ZX279133_WOE_RING));
++	woe_rmw(woe, ZX279133_WOE_REG_GLOBAL, BIT(1) | BIT(2), BIT(1) | BIT(2));
++}
++
++static int woe_tx_alloc(struct zx279133_woe *woe)
++{
++	struct device *soc = woe->eth->dev;
++	struct device *wifi = woe->cfg.wifi_dev;
++	size_t txwi_bytes = ZX279133_WOE_TX_TOKEN_COUNT *
++			    ZX279133_WOE_TXWI_STRIDE;
++	size_t cpu_dmad_bytes = woe->cfg.tx_ndesc * sizeof(struct zx279133_woe_desc);
++	size_t eg_report_bytes = ZX279133_WOE_TX_TOKEN_COUNT *
++				 ZX279133_WOE_EG_REPORT_STRIDE;
++	unsigned int i, idx = 0;
++
++	woe->bp_ring = dma_alloc_coherent(soc,
++					  ZX279133_WOE_TX_BP_ENTRIES *
++					  sizeof(__be32),
++					  &woe->bp_ring_dma, GFP_KERNEL);
++	if (!woe->bp_ring ||
++	    upper_32_bits(woe->bp_ring_dma +
++			  ZX279133_WOE_TX_BP_ENTRIES * sizeof(__be32) - 1U))
++		return -ENOMEM;
++
++	for (i = 0; i < ZX279133_WOE_TX_BP_CHUNKS; i++) {
++		unsigned int j;
++		void *v;
++		dma_addr_t d;
++
++		v = dma_alloc_coherent(soc, ZX279133_WOE_TX_BP_CHUNK_SZ, &d,
++				       GFP_KERNEL);
++		if (!v || upper_32_bits(d + ZX279133_WOE_TX_BP_CHUNK_SZ - 1U) ||
++		    phys_to_dma(wifi, dma_to_phys(soc, d)) != d) {
++			if (v)
++				dma_free_coherent(soc,
++						  ZX279133_WOE_TX_BP_CHUNK_SZ,
++						  v, d);
++			return -ENOMEM;
++		}
++		woe->bp_chunks[i] = v;
++		woe->bp_chunk_dma[i] = d;
++		for (j = 0; j < ZX279133_WOE_TX_BP_PER_CHUNK &&
++			    idx < ZX279133_WOE_TX_BP_COUNT; j++, idx++) {
++			u32 addr = lower_32_bits(d + j * ZX279133_WOE_TX_BP_BUF_SZ);
++
++			woe->bp_ring[idx] = cpu_to_be32(addr);
++		}
++	}
++
++	woe->token_ring = dma_alloc_coherent(soc,
++					     ZX279133_WOE_TX_TOKEN_COUNT *
++					     sizeof(__be16),
++					     &woe->token_ring_dma, GFP_KERNEL);
++	if (!woe->token_ring ||
++	    upper_32_bits(woe->token_ring_dma +
++			  ZX279133_WOE_TX_TOKEN_COUNT * sizeof(__be16) - 1U))
++		return -ENOMEM;
++	for (i = 0; i < ZX279133_WOE_TX_TOKEN_COUNT; i++)
++		woe->token_ring[i] =
++			cpu_to_be16(ZX279133_WOE_TX_TOKEN_BASE + i);
++
++	woe->txwi_ring = dma_alloc_coherent(soc, txwi_bytes, &woe->txwi_ring_dma,
++					    GFP_KERNEL);
++	if (!woe->txwi_ring || upper_32_bits(woe->txwi_ring_dma + txwi_bytes - 1U) ||
++	    phys_to_dma(wifi, dma_to_phys(soc, woe->txwi_ring_dma)) !=
++	    woe->txwi_ring_dma)
++		return -ENOMEM;
++
++	woe->cpu_dmad_va = dma_alloc_coherent(soc, cpu_dmad_bytes,
++					      &woe->cpu_dmad_dma, GFP_KERNEL);
++	if (!woe->cpu_dmad_va ||
++	    upper_32_bits(woe->cpu_dmad_dma + cpu_dmad_bytes - 1U))
++		return -ENOMEM;
++
++	woe->eg_report_va = dma_alloc_coherent(soc, eg_report_bytes,
++					       &woe->eg_report_dma, GFP_KERNEL);
++	if (!woe->eg_report_va ||
++	    upper_32_bits(woe->eg_report_dma + eg_report_bytes - 1U))
++		return -ENOMEM;
++
++	dma_wmb();
++	return 0;
++}
++
++static void woe_tx_free(struct zx279133_woe *woe)
++{
++	struct device *soc = woe->eth->dev;
++	unsigned int i;
++
++	if (woe->eg_report_va) {
++		dma_free_coherent(soc,
++				  ZX279133_WOE_TX_TOKEN_COUNT *
++				  ZX279133_WOE_EG_REPORT_STRIDE,
++				  woe->eg_report_va, woe->eg_report_dma);
++		woe->eg_report_va = NULL;
++	}
++	if (woe->cpu_dmad_va) {
++		dma_free_coherent(soc,
++				  woe->cfg.tx_ndesc *
++				  sizeof(struct zx279133_woe_desc),
++				  woe->cpu_dmad_va, woe->cpu_dmad_dma);
++		woe->cpu_dmad_va = NULL;
++	}
++	if (woe->txwi_ring) {
++		dma_free_coherent(soc,
++				  ZX279133_WOE_TX_TOKEN_COUNT *
++				  ZX279133_WOE_TXWI_STRIDE,
++				  woe->txwi_ring, woe->txwi_ring_dma);
++		woe->txwi_ring = NULL;
++	}
++	if (woe->token_ring) {
++		dma_free_coherent(soc,
++				  ZX279133_WOE_TX_TOKEN_COUNT * sizeof(__be16),
++				  woe->token_ring, woe->token_ring_dma);
++		woe->token_ring = NULL;
++	}
++	for (i = 0; i < ZX279133_WOE_TX_BP_CHUNKS; i++) {
++		if (woe->bp_chunks[i]) {
++			dma_free_coherent(soc, ZX279133_WOE_TX_BP_CHUNK_SZ,
++					  woe->bp_chunks[i],
++					  woe->bp_chunk_dma[i]);
++			woe->bp_chunks[i] = NULL;
++		}
++	}
++	if (woe->bp_ring) {
++		dma_free_coherent(soc,
++				  ZX279133_WOE_TX_BP_ENTRIES * sizeof(__be32),
++				  woe->bp_ring, woe->bp_ring_dma);
++		woe->bp_ring = NULL;
++	}
++}
++
++static irqreturn_t zx279133_woe_buf_rls_irq(int irq, void *data)
++{
++	struct zx279133_woe *woe = data;
++	struct zx279133_eth *eth = woe->eth;
++	unsigned long flags;
++	bool active;
++
++	atomic64_inc(&woe->stat_rls_irq);
++	spin_lock_irqsave(&eth->irq_lock, flags);
++	active = READ_ONCE(woe->rx_active);
++	zx279133_idm_set_masked(eth, ZX279133_WOE_RLS_IRQ_BIT, true);
++	spin_unlock_irqrestore(&eth->irq_lock, flags);
++
++	if (active)
++		napi_schedule_irqoff(&woe->buf_rls_napi);
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t zx279133_woe_idm_irq(int irq, void *data)
++{
++	struct zx279133_woe *woe = data;
++	struct zx279133_eth *eth = woe->eth;
++	unsigned long flags;
++	bool active;
++
++	atomic64_inc(&woe->stat_idm_irq);
++	spin_lock_irqsave(&eth->irq_lock, flags);
++	active = READ_ONCE(woe->rx_active);
++	zx279133_idm_set_masked(eth, ZX279133_WOE_IDM_IRQ_MASK, true);
++	spin_unlock_irqrestore(&eth->irq_lock, flags);
++
++	if (active)
++		napi_schedule_irqoff(&woe->idm_napi);
++	return IRQ_HANDLED;
++}
++
++static int zx279133_woe_buf_rls_poll(struct napi_struct *napi, int budget)
++{
++	struct zx279133_woe *woe =
++		container_of(napi, struct zx279133_woe, buf_rls_napi);
++	struct zx279133_eth *eth = woe->eth;
++	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
++	void __iomem *entries = eth->idm_mem + ZX279133_IDM_FREE_RING3;
++	u32 cnt = readl(idm + ZX279133_WOE_IDM_RLS3_CNT);
++	int work = min_t(u32, cnt, budget);
++	int i, posted = 0;
++
++	if (work) {
++		dma_rmb();
++		spin_lock_bh(&woe->rx_ring_lock);
++		for (i = 0; i < work; i++) {
++			u32 dma_lo = ioread32be(entries + 4U * woe->rls_cursor);
++			struct zx279133_woe_rx_map_entry *e;
++
++			woe->rls_cursor = (woe->rls_cursor + 1U) %
++					  ZX279133_WOE_IDM_RLS3_ENTRIES;
++			e = woe_rx_map_find_locked(woe, dma_lo);
++			if (!e) {
++				atomic64_inc(&woe->stat_rls_misses);
++				continue;
++			}
++			dma_sync_single_for_device(woe->cfg.wifi_dev, e->dma,
++						   woe->rx_dma_len,
++						   DMA_FROM_DEVICE);
++			woe_rx_post_desc_locked(woe, e->dma);
++			posted++;
++		}
++		if (posted) {
++			dma_wmb();
++			writel(woe->rx_head, woe->cfg.rx_cpu_idx_reg);
++			atomic64_add(posted, &woe->stat_rls_bufs);
++		}
++		spin_unlock_bh(&woe->rx_ring_lock);
++		writel((u32)work << 16, idm + ZX279133_WOE_IDM_RLS3_ACK);
++	}
++
++	/* An arrival after draining still belongs to this poll cycle. */
++	if (work == budget || readl(idm + ZX279133_WOE_IDM_RLS3_CNT))
++		return budget;
++
++	if (napi_complete_done(napi, work)) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&eth->irq_lock, flags);
++		if (READ_ONCE(woe->rx_active))
++			zx279133_idm_set_masked(eth, ZX279133_WOE_RLS_IRQ_BIT,
++						false);
++		spin_unlock_irqrestore(&eth->irq_lock, flags);
++		if (READ_ONCE(woe->rx_active) &&
++		    readl(idm + ZX279133_WOE_IDM_RLS3_CNT) &&
++		    napi_schedule_prep(napi)) {
++			spin_lock_irqsave(&eth->irq_lock, flags);
++			zx279133_idm_set_masked(eth, ZX279133_WOE_RLS_IRQ_BIT,
++						true);
++			spin_unlock_irqrestore(&eth->irq_lock, flags);
++			__napi_schedule(napi);
++		}
++	}
++
++	return work;
++}
++
++static void woe_handle_origin(struct zx279133_woe *woe, dma_addr_t idm_dma,
++			      u16 len, u32 meta0)
++{
++	struct zx279133_woe_rx_map_entry *e;
++	u8 report[64];
++	unsigned int orig_off = (meta0 & 0xffffU) == 0x1663U ? 32U : 0U;
++	u32 orig_dma = 0, orig_ctl = 0, orig_info = 0;
++	dma_addr_t repl_dma = 0;
++	void *rx_buf = NULL, *repl_buf = NULL;
++	u32 rx_len;
++
++	if (len < orig_off + 16U || len > sizeof(report))
++		return;
++	if (!zx279133_idm_rx_read_origin(woe->eth, idm_dma, len, report,
++					 sizeof(report)))
++		return;
++
++	spin_lock_bh(&woe->rx_ring_lock);
++	orig_dma = get_unaligned_le32(report + orig_off);
++	e = woe_rx_map_find_locked(woe, orig_dma);
++	if (e) {
++		orig_ctl = get_unaligned_le32(report + orig_off + 4U);
++		orig_info = get_unaligned_le32(report + orig_off + 12U);
++	} else {
++		orig_dma = get_unaligned_be32(report + orig_off);
++		e = woe_rx_map_find_locked(woe, orig_dma);
++		if (e) {
++			orig_ctl = get_unaligned_be32(report + orig_off + 4U);
++			orig_info = get_unaligned_be32(report + orig_off + 12U);
++		}
++	}
++	if (!e) {
++		spin_unlock_bh(&woe->rx_ring_lock);
++		return;
++	}
++	rx_buf = e->buf;
++	repl_dma = e->dma;
++	woe_rx_map_remove_locked(woe, e);
++	spin_unlock_bh(&woe->rx_ring_lock);
++
++	rx_len = FIELD_GET(ZX279133_MT_DMA_CTL_SD_LEN0, orig_ctl);
++	repl_buf = woe->cfg.ops->alloc_rx_buf(woe->cfg.ops_ctx, &repl_dma);
++	if (!repl_buf) {
++		/* Under extreme memory pressure, recycle the buffer to HW RX. */
++		atomic64_inc(&woe->stat_idm_origin_oom);
++		dma_sync_single_for_device(woe->cfg.wifi_dev, orig_dma,
++					   woe->rx_dma_len, DMA_FROM_DEVICE);
++		spin_lock_bh(&woe->rx_ring_lock);
++		woe_rx_map_insert_locked(woe, orig_dma, rx_buf);
++		woe_rx_post_desc_locked(woe, orig_dma);
++		dma_wmb();
++		writel(woe->rx_head, woe->cfg.rx_cpu_idx_reg);
++		spin_unlock_bh(&woe->rx_ring_lock);
++		return;
++	}
++
++	spin_lock_bh(&woe->rx_ring_lock);
++	woe_rx_map_insert_locked(woe, repl_dma, repl_buf);
++	woe_rx_post_desc_locked(woe, repl_dma);
++	dma_wmb();
++	writel(woe->rx_head, woe->cfg.rx_cpu_idx_reg);
++	spin_unlock_bh(&woe->rx_ring_lock);
++
++	atomic64_inc(&woe->stat_idm_origin);
++	woe->cfg.ops->deliver_origin(woe->cfg.ops_ctx, rx_buf, rx_len,
++				      orig_info);
++}
++
++/* A hardware BA notification carries a 32-byte reorder descriptor.  Its
++ * third word identifies the original Wi-Fi page; the IDM report is a
++ * separate allocation.  NP2 Ethernet exceptions have no such descriptor.
++ */
++static void woe_handle_reorder(struct zx279133_woe *woe, dma_addr_t idm_dma,
++			       u16 len, bool hw_report)
++{
++	struct zx279133_woe_rx_map_entry *le, *be, *entry;
++	struct net_device *ndev;
++	struct sk_buff *skb = NULL;
++	u32 words[8], frame_len, offset, status, kind;
++	bool swap, deliver;
++	unsigned int i;
++
++	if (!zx279133_idm_rx_read_origin(woe->eth, idm_dma, len,
++					 words, sizeof(words)) || len != sizeof(words)) {
++		woe->reorder_bad++;
++		return;
++	}
++
++	spin_lock_bh(&woe->rx_ring_lock);
++	le = woe_rx_map_find_locked(woe, get_unaligned_le32(&words[2]));
++	be = woe_rx_map_find_locked(woe, get_unaligned_be32(&words[2]));
++	if ((!le && !be) || (le && be && le != be)) {
++		woe->reorder_missed++;
++		goto unlock;
++	}
++	swap = !le;
++	entry = le ? le : be;
++	for (i = 0; i < ARRAY_SIZE(words); i++)
++		words[i] = swap ? get_unaligned_be32(&words[i]) :
++				  get_unaligned_le32(&words[i]);
++
++	kind = words[0] & 3;
++	frame_len = FIELD_GET(GENMASK(23, 10), words[3]);
++	offset = words[3] >> 24;
++	status = words[4] >> 28;
++	woe->reorder_status[status]++;
++	/* A notification with bit 18 set requests disposal. Status 9/B
++	 * carries translated Ethernet data. For a status-only kind 2
++	 * record hardware retains ownership of the original allocation.
++	 */
++	deliver = !hw_report || (!(words[4] & BIT(18)) &&
++				 ((status & 0xd) == 9));
++	if (!deliver && kind == 2) {
++		woe->reorder_deferred++;
++		goto unlock;
++	}
++
++	if (deliver) {
++		if (frame_len < ETH_HLEN || offset > woe->rx_dma_len ||
++		    frame_len > woe->rx_dma_len - offset) {
++			woe->reorder_bad++;
++			if (kind == 2) {
++				woe->reorder_deferred++;
++				goto unlock;
++			}
++		} else {
++			skb = napi_alloc_skb(&woe->idm_napi, frame_len);
++			if (skb) {
++				dma_sync_single_for_cpu(woe->cfg.wifi_dev, entry->dma,
++					woe->rx_dma_len, DMA_FROM_DEVICE);
++				skb_put_data(skb, entry->buf +
++					woe->cfg.rx_buf_offset + offset, frame_len);
++			}
++		}
++	}
++	dma_sync_single_for_device(woe->cfg.wifi_dev, entry->dma,
++				   woe->rx_dma_len, DMA_FROM_DEVICE);
++	woe_rx_post_desc_locked(woe, entry->dma);
++	dma_wmb();
++	writel(woe->rx_head, woe->cfg.rx_cpu_idx_reg);
++	woe->reorder_returned++;
++unlock:
++	spin_unlock_bh(&woe->rx_ring_lock);
++	if (!skb)
++		return;
++	rcu_read_lock();
++	ndev = rcu_dereference(woe->eth->woe_ndev);
++	if (ndev && netif_running(ndev)) {
++		skb->dev = ndev;
++		skb->protocol = eth_type_trans(skb, ndev);
++		napi_gro_receive(&woe->idm_napi, skb);
++		woe->reorder_delivered++;
++	} else {
++		dev_kfree_skb_any(skb);
++	}
++	rcu_read_unlock();
++}
++
++static int woe_process_idm_queue(struct zx279133_woe *woe, unsigned int queue,
++				 int budget)
++{
++	struct zx279133_eth *eth = woe->eth;
++	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
++	unsigned int slot = eth->rx_cons[queue];
++	int done = 0;
++
++	while (done < budget) {
++		struct zx279133_idm_desc *d =
++			&eth->rx_descs[queue * ZX279133_IDM_RX_RING_SIZE + slot];
++		dma_addr_t dma = le32_to_cpu(READ_ONCE(d->address));
++		u32 word1, meta0;
++		u16 len;
++		u8 reason;
++
++		if (!dma)
++			break;
++		dma_rmb();
++		word1 = le32_to_cpu(READ_ONCE(d->length_flags));
++		meta0 = le32_to_cpu(READ_ONCE(d->metadata[0]));
++		len = word1 & GENMASK(13, 0);
++		reason = meta0 & 0xffU;
++
++		WRITE_ONCE(d->address, 0);
++		slot = (slot + 1U) & (ZX279133_IDM_RX_RING_SIZE - 1U);
++		eth->rx_cons[queue] = slot;
++		done++;
++		dma_wmb();
++		writel(1U | (queue << 12), idm + ZX279133_IDM_RX_RELEASE);
++
++		if ((word1 & BIT(29)) || (reason == 0x63U && len == 32)) {
++			woe_handle_reorder(woe, dma, len, !!(word1 & BIT(29)));
++		} else if (reason == 0x62U || (meta0 & 0xffffU) == 0x1663U) {
++			/* Only the IDM NAPI poll owns these diagnostic counters. */
++			if (reason == 0x62U) {
++				u32 *n = &woe->origin_reason[(meta0 >> 8) & 0xffU];
++
++				WRITE_ONCE(*n, *n + 1);
++			} else {
++				WRITE_ONCE(woe->reorder_origins, woe->reorder_origins + 1);
++			}
++			woe_handle_origin(woe, dma, len, meta0);
++		} else {
++			struct sk_buff *skb;
++			struct net_device *ndev;
++
++			skb = zx279133_idm_rx_buf_to_skb(eth, dma, len);
++			if (!skb)
++				continue;
++			if ((meta0 & 0xffffU) == 0x0465U &&
++			    READ_ONCE(woe->sta_mode) && skb->len >= ETH_HLEN)
++				woe_queue_sa_learn(woe,
++						   ((struct ethhdr *)skb->data)->h_source);
++			rcu_read_lock();
++			ndev = rcu_dereference(eth->woe_ndev);
++			if (ndev && netif_running(ndev)) {
++				skb->dev = ndev;
++				skb->protocol = eth_type_trans(skb, ndev);
++				atomic64_inc(&woe->stat_idm_trap_skb);
++				napi_gro_receive(&woe->idm_napi, skb);
++			} else {
++				dev_kfree_skb_any(skb);
++			}
++			rcu_read_unlock();
++		}
++	}
++
++	return done;
++}
++
++static int zx279133_woe_idm_poll(struct napi_struct *napi, int budget)
++{
++	struct zx279133_woe *woe =
++		container_of(napi, struct zx279133_woe, idm_napi);
++	struct zx279133_eth *eth = woe->eth;
++	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
++	int work = 0;
++
++	work += woe_process_idm_queue(woe, 16U, budget - work);
++	if (work < budget)
++		work += woe_process_idm_queue(woe, 17U, budget - work);
++
++	/* An arrival after draining still belongs to this poll cycle. */
++	if (work == budget || readl(idm + ZX279133_WOE_IDM_Q16_17_CNT))
++		return budget;
++
++	if (napi_complete_done(napi, work)) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&eth->irq_lock, flags);
++		if (READ_ONCE(woe->rx_active))
++			zx279133_idm_set_masked(eth, ZX279133_WOE_IDM_IRQ_MASK,
++						false);
++		spin_unlock_irqrestore(&eth->irq_lock, flags);
++		if (READ_ONCE(woe->rx_active) &&
++		    readl(idm + ZX279133_WOE_IDM_Q16_17_CNT) &&
++		    napi_schedule_prep(napi)) {
++			spin_lock_irqsave(&eth->irq_lock, flags);
++			zx279133_idm_set_masked(eth, ZX279133_WOE_IDM_IRQ_MASK,
++						true);
++			spin_unlock_irqrestore(&eth->irq_lock, flags);
++			__napi_schedule(napi);
++		}
++	}
++
++	return work;
++}
++
++int zx279133_woe_probe_check(void)
++{
++	struct device_node *np;
++	bool ready;
++
++	mutex_lock(&zx279133_woe_global_lock);
++	ready = !!g_zx279133_woe;
++	mutex_unlock(&zx279133_woe_global_lock);
++	if (ready)
++		return 0;
++
++	np = of_find_compatible_node(NULL, NULL, "zte,f7615uv3b-nppt");
++	if (np) {
++		of_node_put(np);
++		return -EPROBE_DEFER;
++	}
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_probe_check);
++
++struct zx279133_woe_handle *
++zx279133_woe_attach(const struct zx279133_woe_attach_cfg *cfg)
++{
++	struct device_node *np;
++	struct zx279133_woe *woe;
++	struct zx279133_eth *eth;
++	void __iomem *idm;
++	int ret;
++
++	if (!cfg || !cfg->wifi_dev || !cfg->ops || !cfg->ops->alloc_rx_buf ||
++	    !cfg->ops->free_rx_buf || !cfg->ops->deliver_origin ||
++	    !cfg->rx_desc_va || !cfg->rx_cpu_idx_reg || !cfg->tx_ndesc ||
++	    !cfg->rx_ndesc || !cfg->tx_dma_idx_reg || !cfg->tx_desc_va ||
++	    !cfg->tx_priv || !cfg->pause_tx || !cfg->resume_tx)
++		return ERR_PTR(-EINVAL);
++
++	mutex_lock(&zx279133_woe_global_lock);
++	woe = g_zx279133_woe;
++	if (!woe) {
++		mutex_unlock(&zx279133_woe_global_lock);
++		np = of_find_compatible_node(NULL, NULL, "zte,f7615uv3b-nppt");
++		if (np) {
++			of_node_put(np);
++			return ERR_PTR(-EPROBE_DEFER);
++		}
++		return NULL;
++	}
++
++	mutex_lock(&woe->lock);
++	if (woe->attached) {
++		mutex_unlock(&woe->lock);
++		mutex_unlock(&zx279133_woe_global_lock);
++		return ERR_PTR(-EBUSY);
++	}
++
++	eth = woe->eth;
++	if (device_iommu_mapped(eth->dev) || device_iommu_mapped(cfg->wifi_dev) ||
++	    upper_32_bits(cfg->tx_desc_dma) || upper_32_bits(cfg->rx_desc_dma) ||
++	    phys_to_dma(eth->dev, dma_to_phys(cfg->wifi_dev, cfg->tx_desc_dma)) !=
++	    cfg->tx_desc_dma ||
++	    phys_to_dma(eth->dev, dma_to_phys(cfg->wifi_dev, cfg->rx_desc_dma)) !=
++	    cfg->rx_desc_dma) {
++		ret = -ERANGE;
++		goto err_unlock;
++	}
++
++	ret = zx279133_port_datapath_get(eth, ZX279133_DATAPATH_USER_WOE);
++	if (ret)
++		goto err_unlock;
++	woe->datapath_held = true;
++	woe->cfg = *cfg;
++	woe->rx_dma_len = SKB_WITH_OVERHEAD(cfg->rx_buf_size) -
++			  cfg->rx_buf_offset;
++	woe->eg_seen = 0;
++	woe->eg_rd = 0;
++	woe->rls_cursor = 0;
++	bitmap_zero(woe->tx_slot_done, ZX279133_WOE_TX_TOKEN_COUNT);
++	memset(woe->rx_buf_map, 0, sizeof(woe->rx_buf_map));
++
++	woe->ba_mem = dma_alloc_coherent(eth->dev, ZX279133_WOE_BA_BYTES,
++					 &woe->ba_dma, GFP_KERNEL);
++	if (!woe->ba_mem ||
++	    upper_32_bits(woe->ba_dma + ZX279133_WOE_BA_BYTES - 1U)) {
++		ret = woe->ba_mem ? -ERANGE : -ENOMEM;
++		goto err_cleanup;
++	}
++
++	ret = woe_tx_alloc(woe);
++	if (ret)
++		goto err_cleanup;
++
++	ret = woe_tx_hw_program(woe);
++	if (ret)
++		goto err_cleanup;
++
++	netif_napi_add(woe->napi_ndev, &woe->buf_rls_napi,
++		       zx279133_woe_buf_rls_poll);
++	netif_napi_add(woe->napi_ndev, &woe->idm_napi, zx279133_woe_idm_poll);
++
++	idm = eth->base + ZX279133_IDM_BASE;
++	writel(0x00ff0000U, idm + 0x0048U);
++	writel(ZX279133_WOE_RLS_IRQ_BIT, idm + 0x004cU);
++
++	ret = request_irq(eth->irqs[3], zx279133_woe_buf_rls_irq,
++			  IRQF_NO_AUTOEN, "zx279133-woe-rls", woe);
++	if (ret)
++		goto err_del_napi;
++
++	ret = request_irq(eth->irqs[2], zx279133_woe_idm_irq, IRQF_NO_AUTOEN,
++			  "zx279133-woe-idm", woe);
++	if (ret) {
++		free_irq(eth->irqs[3], woe);
++		goto err_del_napi;
++	}
++
++	woe->irqs_requested = true;
++	woe->attached = true;
++	mutex_unlock(&woe->lock);
++	mutex_unlock(&zx279133_woe_global_lock);
++	return &woe->handle;
++
++err_del_napi:
++	netif_napi_del(&woe->idm_napi);
++	netif_napi_del(&woe->buf_rls_napi);
++err_cleanup:
++	woe_tx_free(woe);
++	if (woe->ba_mem) {
++		dma_free_coherent(eth->dev, ZX279133_WOE_BA_BYTES, woe->ba_mem,
++				  woe->ba_dma);
++		woe->ba_mem = NULL;
++	}
++	if (woe->datapath_held) {
++		zx279133_port_datapath_put(eth, ZX279133_DATAPATH_USER_WOE,
++					   NULL);
++		woe->datapath_held = false;
++	}
++err_unlock:
++	mutex_unlock(&woe->lock);
++	mutex_unlock(&zx279133_woe_global_lock);
++	return ERR_PTR(ret);
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_attach);
++
++void zx279133_woe_detach(struct zx279133_woe_handle *h)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	struct zx279133_eth *eth;
++	unsigned long flags;
++	unsigned int i;
++	u32 sdt100[4] = {};
++
++	if (!woe)
++		return;
++
++	eth = woe->eth;
++	mutex_lock(&woe->lock);
++	if (!woe->attached)
++		goto out_unlock;
++
++	WRITE_ONCE(woe->rx_active, false);
++	spin_lock_irqsave(&eth->irq_lock, flags);
++	zx279133_idm_set_masked(eth,
++				ZX279133_WOE_IDM_IRQ_MASK |
++				ZX279133_WOE_RLS_IRQ_BIT,
++				true);
++	spin_unlock_irqrestore(&eth->irq_lock, flags);
++
++	if (woe->irqs_requested) {
++		disable_irq(eth->irqs[2]);
++		disable_irq(eth->irqs[3]);
++		free_irq(eth->irqs[2], woe);
++		free_irq(eth->irqs[3], woe);
++		woe->irqs_requested = false;
++	}
++	napi_disable(&woe->idm_napi);
++	napi_disable(&woe->buf_rls_napi);
++	netif_napi_del(&woe->idm_napi);
++	netif_napi_del(&woe->buf_rls_napi);
++
++	woe_wr(woe, ZX279133_WOE_REG_TX_EN, 0U);
++	woe_rmw(woe, ZX279133_WOE_REG_GLOBAL, 7U, 0U);
++	woe_rmw(woe, ZX279133_WOE_REG_RX_ENABLE, BIT(ZX279133_WOE_RING), 0U);
++
++	if (woe->ba_active)
++		woe_ba_hw_teardown(woe);
++	if (woe->sta_bound) {
++		for (i = 0; i < 8; i++)
++			woe_sdt103_write(woe, woe->sta_tid_base + i, false,
++					 false);
++		woe_sdt101_write(woe, false, 0, 0, 0);
++		if (woe->sa_zcam_active) {
++			zx279133_offload_sdt110_clear(woe->eth, woe->sa_zblock,
++						      woe->sa_zcell,
++						      woe->sa_zaddr);
++			woe->sa_zcam_active = false;
++		}
++		woe->sta_bound = false;
++	}
++	woe_sdt110_learn_flush(woe);
++	zx279133_eram_write(eth, 27378U, sdt100);
++
++	if (woe->vif_bound) {
++		rcu_assign_pointer(eth->woe_ndev, NULL);
++		WRITE_ONCE(eth->woe_vport, 0);
++		WRITE_ONCE(eth->woe_wan_mode, false);
++		synchronize_rcu();
++		zx279133_program_spa_woe_mac(eth, NULL);
++		zx279133_offload_router_mac_set(eth, woe->vif_mac, false);
++		woe->vif_bound = false;
++	}
++
++	spin_lock_bh(&woe->rx_ring_lock);
++	for (i = 0; i < ZX279133_WOE_RX_MAP_SIZE; i++) {
++		if (!woe->rx_buf_map[i].used)
++			continue;
++		woe->cfg.ops->free_rx_buf(woe->cfg.ops_ctx,
++					   woe->rx_buf_map[i].buf);
++		woe->rx_buf_map[i].used = false;
++		woe->rx_buf_map[i].buf = NULL;
++	}
++	spin_unlock_bh(&woe->rx_ring_lock);
++
++	woe_tx_free(woe);
++	if (woe->ba_mem) {
++		dma_free_coherent(eth->dev, ZX279133_WOE_BA_BYTES, woe->ba_mem,
++				  woe->ba_dma);
++		woe->ba_mem = NULL;
++	}
++	if (woe->datapath_held) {
++		zx279133_port_datapath_put(eth, ZX279133_DATAPATH_USER_WOE,
++					   NULL);
++		woe->datapath_held = false;
++	}
++	woe->attached = false;
++out_unlock:
++	mutex_unlock(&woe->lock);
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_detach);
++
++int zx279133_woe_get_cpu_tx_ring(struct zx279133_woe_handle *h,
++				 void **desc_va, dma_addr_t *desc_dma,
++				 u32 *ndesc, void __iomem **kick_reg,
++				 void __iomem **rd_reg)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++
++	if (!woe || !woe->attached)
++		return -ENODEV;
++	*desc_va = woe->cpu_dmad_va;
++	*desc_dma = woe->cpu_dmad_dma;
++	*ndesc = woe->cfg.tx_ndesc;
++	*kick_reg = woe->eth->base + 4U * ZX279133_WOE_REG_CPUDMAD_WR;
++	*rd_reg = woe->eth->base + 4U * ZX279133_WOE_REG_CPUDMAD_RD;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_get_cpu_tx_ring);
++
++int zx279133_woe_rx_register_buf(struct zx279133_woe_handle *h,
++				 dma_addr_t dma, void *buf)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	int ret;
++
++	if (!woe || !woe->attached || !buf || upper_32_bits(dma))
++		return -EINVAL;
++	spin_lock_bh(&woe->rx_ring_lock);
++	ret = woe_rx_map_insert_locked(woe, dma, buf);
++	spin_unlock_bh(&woe->rx_ring_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_rx_register_buf);
++
++void zx279133_woe_rx_flush_bufs(struct zx279133_woe_handle *h)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	unsigned int i;
++
++	if (!woe)
++		return;
++	spin_lock_bh(&woe->rx_ring_lock);
++	for (i = 0; i < ZX279133_WOE_RX_MAP_SIZE; i++) {
++		if (!woe->rx_buf_map[i].used)
++			continue;
++		woe->cfg.ops->free_rx_buf(woe->cfg.ops_ctx,
++					   woe->rx_buf_map[i].buf);
++		woe->rx_buf_map[i].used = false;
++		woe->rx_buf_map[i].buf = NULL;
++	}
++	spin_unlock_bh(&woe->rx_ring_lock);
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_rx_flush_bufs);
++
++int zx279133_woe_rx_start(struct zx279133_woe_handle *h, u32 init_head)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	struct zx279133_eth *eth;
++	u32 sdt100[4] = { 0x06400000U, 0x80002080U, 0U, 0U };
++	unsigned long flags;
++	int ret;
++
++	if (!woe || !woe->attached)
++		return -ENODEV;
++	eth = woe->eth;
++
++	mutex_lock(&woe->lock);
++	if (woe->rx_active) {
++		mutex_unlock(&woe->lock);
++		return 0;
++	}
++
++	ret = zx279133_woe_vport_prepare(eth, ZX279133_WOE_VPORT, true);
++	if (ret)
++		goto out_unlock;
++	ret = zx279133_eram_write(eth, 27378U, sdt100);
++	if (ret)
++		goto out_unlock;
++
++	woe_rx_hw_program(woe, init_head);
++	WRITE_ONCE(woe->rx_active, true);
++	napi_enable(&woe->buf_rls_napi);
++	napi_enable(&woe->idm_napi);
++	enable_irq(eth->irqs[3]);
++	enable_irq(eth->irqs[2]);
++
++	spin_lock_irqsave(&eth->irq_lock, flags);
++	zx279133_idm_set_masked(eth,
++				ZX279133_WOE_IDM_IRQ_MASK |
++				ZX279133_WOE_RLS_IRQ_BIT,
++				false);
++	spin_unlock_irqrestore(&eth->irq_lock, flags);
++
++out_unlock:
++	mutex_unlock(&woe->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_rx_start);
++
++int zx279133_woe_vif_bind(struct zx279133_woe_handle *h,
++			  struct net_device *ndev, const u8 *mac,
++			  u8 bss_idx, bool sta_mode)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	struct zx279133_eth *eth;
++	int ret;
++
++	if (!woe || !ndev || !mac || !is_valid_ether_addr(mac))
++		return -EINVAL;
++	eth = woe->eth;
++
++	mutex_lock(&woe->lock);
++	if (!woe->attached) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++	if (woe->vif_bound)
++		zx279133_offload_router_mac_set(eth, woe->vif_mac, false);
++
++	ret = zx279133_woe_vport_prepare(eth, ZX279133_WOE_VPORT, sta_mode);
++	if (ret)
++		goto out_unlock;
++
++	zx279133_program_spa_woe_mac(eth, mac);
++	ret = zx279133_offload_router_mac_set(eth, mac, true);
++	if (ret)
++		goto out_unlock;
++
++	ether_addr_copy(woe->vif_mac, mac);
++	woe->vif_bss_idx = bss_idx;
++	woe->sta_mode = sta_mode;
++	woe->vif_bound = true;
++	WRITE_ONCE(eth->woe_vport, ZX279133_WOE_VPORT);
++	WRITE_ONCE(eth->woe_wan_mode, sta_mode);
++	rcu_assign_pointer(eth->woe_ndev, ndev);
++out_unlock:
++	mutex_unlock(&woe->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_vif_bind);
++
++void zx279133_woe_vif_unbind(struct zx279133_woe_handle *h,
++			     struct net_device *ndev)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	struct zx279133_eth *eth;
++
++	if (!woe)
++		return;
++	eth = woe->eth;
++
++	mutex_lock(&woe->lock);
++	if (!woe->vif_bound || rcu_access_pointer(eth->woe_ndev) != ndev)
++		goto out_unlock;
++
++	rcu_assign_pointer(eth->woe_ndev, NULL);
++	WRITE_ONCE(eth->woe_vport, 0);
++	WRITE_ONCE(eth->woe_wan_mode, false);
++	synchronize_rcu();
++	zx279133_program_spa_woe_mac(eth, NULL);
++	zx279133_offload_router_mac_set(eth, woe->vif_mac, false);
++	woe->vif_bound = false;
++	woe->sta_mode = false;
++	woe_sdt110_learn_flush(woe);
++out_unlock:
++	mutex_unlock(&woe->lock);
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_vif_unbind);
++
++int zx279133_woe_sta_add(struct zx279133_woe_handle *h, const u8 *peer_mac,
++			 u16 wcid, u8 bss_idx, const u32 *txwi_words,
++			 unsigned int nwords)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	unsigned int i;
++	int slot, ret;
++
++	if (!woe || !peer_mac || !txwi_words || nwords != 19)
++		return -EINVAL;
++
++	mutex_lock(&woe->lock);
++	if (!woe->attached) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++
++	if (woe->sta_bound && woe->sta_wcid == wcid) {
++		/* Idempotent update (e.g. key install enabling PROTECT_FRAME). */
++		for (i = 0; i < 19; i++) {
++			woe->peer_txwi[i] = txwi_words[i];
++			woe_wr(woe, 528448U + i, txwi_words[i]);
++		}
++		ret = 0;
++		goto out_unlock;
++	}
++
++	if (woe->sta_bound) {
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++
++	slot = find_first_zero_bit(woe->tid_slots_used,
++				   ZX279133_WOE_SDT103_STAS);
++	if (slot >= ZX279133_WOE_SDT103_STAS) {
++		ret = -ENOSPC;
++		goto out_unlock;
++	}
++	__set_bit(slot, woe->tid_slots_used);
++	woe->sta_tid_base = slot * 8U;
++	woe->sta_wcid = wcid;
++	woe->sta_bss_idx = bss_idx;
++	ether_addr_copy(woe->peer_mac, peer_mac);
++
++	for (i = 0; i < 8; i++) {
++		ret = woe_sdt103_write(woe, woe->sta_tid_base + i, true, false);
++		if (ret)
++			goto err_rollback_sdt103;
++	}
++	ret = woe_sdt101_write(woe, true, wcid, woe->sta_tid_base, bss_idx);
++	if (ret)
++		goto err_rollback_sdt103;
++
++	ret = woe_sdt110_write_ap(woe, peer_mac, wcid, woe->sta_tid_base,
++				  bss_idx);
++	if (ret) {
++		woe_sdt101_write(woe, false, 0, 0, 0);
++		goto err_rollback_sdt103;
++	}
++
++	for (i = 0; i < 19; i++) {
++		woe->peer_txwi[i] = txwi_words[i];
++		woe_wr(woe, 528448U + i, txwi_words[i]);
++	}
++	woe->sta_bound = true;
++	mutex_unlock(&woe->lock);
++	return 0;
++
++err_rollback_sdt103:
++	for (i = 0; i < 8; i++)
++		woe_sdt103_write(woe, woe->sta_tid_base + i, false, false);
++	__clear_bit(slot, woe->tid_slots_used);
++out_unlock:
++	mutex_unlock(&woe->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_sta_add);
++
++void zx279133_woe_sta_del(struct zx279133_woe_handle *h, u16 wcid)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	unsigned int i;
++
++	if (!woe)
++		return;
++	mutex_lock(&woe->lock);
++	if (!woe->sta_bound || woe->sta_wcid != wcid)
++		goto out_unlock;
++
++	if (woe->ba_active && woe->ba_wcid == wcid)
++		woe_ba_hw_teardown(woe);
++	for (i = 0; i < 8; i++)
++		woe_sdt103_write(woe, woe->sta_tid_base + i, false, false);
++	woe_sdt101_write(woe, false, 0, 0, 0);
++	if (woe->sa_zcam_active) {
++		zx279133_offload_sdt110_clear(woe->eth, woe->sa_zblock,
++					      woe->sa_zcell, woe->sa_zaddr);
++		woe->sa_zcam_active = false;
++	}
++	woe_sdt110_learn_flush(woe);
++	__clear_bit(woe->sta_tid_base / 8U, woe->tid_slots_used);
++	woe->sta_bound = false;
++out_unlock:
++	mutex_unlock(&woe->lock);
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_sta_del);
++
++int zx279133_woe_ba_start(struct zx279133_woe_handle *h, u16 wcid, u8 tid,
++			  u16 ssn, u16 buf_size)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	int ret;
++
++	if (!woe || tid >= 8)
++		return -EINVAL;
++	/* Only reorder context 0 is implemented. Reserve it for best-effort
++	 * data; mt76 keeps all other traffic identifiers and their BA state.
++	 */
++	if (tid != 0)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&woe->lock);
++	if (!woe->attached || !woe->sta_bound || woe->sta_wcid != wcid) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++	if (woe->ba_active) {
++		ret = (woe->ba_wcid == wcid && woe->ba_tid == tid) ? 0 : -EBUSY;
++		goto out_unlock;
++	}
++	ret = woe_ba_hw_setup(woe, ssn, buf_size);
++	if (ret)
++		goto out_unlock;
++	ret = woe_sdt103_write(woe, woe->sta_tid_base + tid, true, true);
++	if (ret) {
++		woe->ba_active = true;
++		woe_ba_hw_teardown(woe);
++		goto out_unlock;
++	}
++	woe->ba_active = true;
++	woe->ba_wcid = wcid;
++	woe->ba_tid = tid;
++out_unlock:
++	mutex_unlock(&woe->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_ba_start);
++
++void zx279133_woe_ba_stop(struct zx279133_woe_handle *h, u16 wcid, u8 tid)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++
++	if (!woe || tid >= 8)
++		return;
++	mutex_lock(&woe->lock);
++	if (!woe->ba_active || woe->ba_wcid != wcid || woe->ba_tid != tid)
++		goto out_unlock;
++	woe_sdt103_write(woe, woe->sta_tid_base + tid, woe->sta_bound, false);
++	woe_ba_hw_teardown(woe);
++out_unlock:
++	mutex_unlock(&woe->lock);
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_ba_stop);
++
++/* WFDMA consumes both normal mt76 and PPE traffic from the merged ring.
++ * Advance its read pointer once per firmware completion batch, including
++ * batches containing only mt76 tokens. Sampling under the same lock keeps
++ * completions on the two WA queues from publishing older positions.
++ */
++void zx279133_woe_tx_update_consumer(struct zx279133_woe_handle *h)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	u32 pos;
++
++	if (!woe || !woe->cfg.tx_dma_idx_reg)
++		return;
++	spin_lock_bh(&woe->tx_reclaim_lock);
++	pos = readl(woe->cfg.tx_dma_idx_reg);
++	if (pos < woe->cfg.tx_ndesc)
++		woe_wr(woe, ZX279133_WOE_REG_TXDMAD_RD, pos);
++	spin_unlock_bh(&woe->tx_reclaim_lock);
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_tx_update_consumer);
++
++void zx279133_woe_tx_free_notify(struct zx279133_woe_handle *h, u16 token)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	u16 idx, slot;
++	u32 hw_wr, payload;
++	bool recycled = false;
++
++	if (!woe || token < ZX279133_WOE_TX_TOKEN_BASE ||
++	    token >= ZX279133_WOE_TX_TOKEN_BASE + ZX279133_WOE_TX_TOKEN_COUNT)
++		return;
++
++	idx = token - ZX279133_WOE_TX_TOKEN_BASE;
++	spin_lock_bh(&woe->tx_reclaim_lock);
++
++	hw_wr = woe_rd(woe, ZX279133_WOE_REG_EG_REPORT_WR) &
++		(ZX279133_WOE_TX_TOKEN_COUNT - 1U);
++	if (woe->eg_seen != hw_wr)
++		dma_rmb();
++	while (woe->eg_seen != hw_wr) {
++		const u8 *r = woe->eg_report_va +
++			      woe->eg_seen * ZX279133_WOE_EG_REPORT_STRIDE;
++		u16 r_tok = get_unaligned_le16(r);
++		u32 r_pay = get_unaligned_le32(r + 4U);
++
++		if (r_tok >= ZX279133_WOE_TX_TOKEN_BASE &&
++		    r_tok < ZX279133_WOE_TX_TOKEN_BASE +
++			    ZX279133_WOE_TX_TOKEN_COUNT) {
++			u16 r_idx = r_tok - ZX279133_WOE_TX_TOKEN_BASE;
++
++			woe->tx_slot[r_idx] = (u16)woe->eg_seen;
++			woe->tx_payload[r_idx] = r_pay;
++		}
++		__clear_bit(woe->eg_seen, woe->tx_slot_done);
++		woe->eg_seen = (woe->eg_seen + 1U) &
++			       (ZX279133_WOE_TX_TOKEN_COUNT - 1U);
++	}
++
++	payload = woe->tx_payload[idx];
++	if (payload) {
++		WRITE_ONCE(woe->last_payload, payload);
++		woe->tx_payload[idx] = 0;
++		slot = woe->tx_slot[idx];
++		__set_bit(slot, woe->tx_slot_done);
++
++		woe->bp_wr = (woe->bp_wr + 1U) &
++			     (ZX279133_WOE_TX_BP_ENTRIES - 1U);
++		woe->bp_ring[woe->bp_wr] = cpu_to_be32(payload);
++
++		woe->token_wr = (woe->token_wr + 1U) &
++				(ZX279133_WOE_TX_TOKEN_COUNT - 1U);
++		woe->token_ring[woe->token_wr] = cpu_to_be16(token);
++
++		while (woe->eg_rd != woe->eg_seen &&
++		       test_and_clear_bit(woe->eg_rd, woe->tx_slot_done))
++			woe->eg_rd = (woe->eg_rd + 1U) &
++				     (ZX279133_WOE_TX_TOKEN_COUNT - 1U);
++
++		dma_wmb();
++		woe_wr(woe, ZX279133_WOE_REG_EG_REPORT_RD, woe->eg_rd);
++		woe_wr(woe, ZX279133_WOE_REG_TXWI_RD, woe->eg_rd);
++		woe_wr(woe, ZX279133_WOE_REG_BP_WR, woe->bp_wr);
++		woe_wr(woe, ZX279133_WOE_REG_TOKEN_WR, woe->token_wr);
++		recycled = true;
++	}
++
++	spin_unlock_bh(&woe->tx_reclaim_lock);
++	if (recycled)
++		atomic64_inc(&woe->stat_tx_free);
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_tx_free_notify);
++
++void zx279133_woe_ser_pause(struct zx279133_woe_handle *h)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	struct zx279133_eth *eth;
++	unsigned long flags;
++
++	if (!woe)
++		return;
++	eth = woe->eth;
++
++	mutex_lock(&woe->lock);
++	if (!woe->attached || woe->ser_paused)
++		goto out_unlock;
++
++	WRITE_ONCE(woe->rx_active, false);
++	spin_lock_irqsave(&eth->irq_lock, flags);
++	zx279133_idm_set_masked(eth,
++				ZX279133_WOE_IDM_IRQ_MASK |
++				ZX279133_WOE_RLS_IRQ_BIT,
++				true);
++	spin_unlock_irqrestore(&eth->irq_lock, flags);
++
++	if (woe->irqs_requested) {
++		disable_irq(eth->irqs[2]);
++		disable_irq(eth->irqs[3]);
++	}
++	napi_disable(&woe->idm_napi);
++	napi_disable(&woe->buf_rls_napi);
++
++	woe_rmw(woe, ZX279133_WOE_REG_RX_ENABLE, BIT(ZX279133_WOE_RING), 0U);
++	woe_rmw(woe, ZX279133_WOE_REG_GLOBAL, 7U, 0U);
++	woe->ser_paused = true;
++out_unlock:
++	mutex_unlock(&woe->lock);
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_ser_pause);
++
++int zx279133_woe_ser_resume(struct zx279133_woe_handle *h, u32 init_rx_head)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++	struct zx279133_eth *eth;
++	unsigned long flags;
++	unsigned int i;
++
++	if (!woe)
++		return -ENODEV;
++	eth = woe->eth;
++
++	mutex_lock(&woe->lock);
++	if (!woe->attached) {
++		mutex_unlock(&woe->lock);
++		return -ENODEV;
++	}
++	if (!woe->ser_paused) {
++		mutex_unlock(&woe->lock);
++		return 0;
++	}
++
++	woe_wr(woe, ZX279133_WOE_REG_CPUDMAD_WR, 0U);
++	woe_wr(woe, ZX279133_WOE_REG_TX_BELL, woe->cfg.tx_cpu_idx_phys);
++	woe->tx_started = false;
++	woe_rmw(woe, ZX279133_WOE_REG_TX_EN, BIT(8), 0);
++	woe_rmw(woe, ZX279133_WOE_REG_GLOBAL, 5U, 5U);
++	for (i = 0; woe->sta_bound && i < 19; i++)
++		woe_wr(woe, 528448U + i, woe->peer_txwi[i]);
++
++	woe_rx_hw_program(woe, init_rx_head);
++	WRITE_ONCE(woe->rx_active, true);
++	napi_enable(&woe->buf_rls_napi);
++	napi_enable(&woe->idm_napi);
++	if (woe->irqs_requested) {
++		enable_irq(eth->irqs[3]);
++		enable_irq(eth->irqs[2]);
++	}
++
++	spin_lock_irqsave(&eth->irq_lock, flags);
++	zx279133_idm_set_masked(eth,
++				ZX279133_WOE_IDM_IRQ_MASK |
++				ZX279133_WOE_RLS_IRQ_BIT,
++				false);
++	spin_unlock_irqrestore(&eth->irq_lock, flags);
++
++	woe->ser_paused = false;
++	mutex_unlock(&woe->lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_ser_resume);
++
++int zx279133_woe_setup_tc(struct zx279133_woe_handle *h,
++			  struct net_device *ndev, enum tc_setup_type type,
++			  void *type_data)
++{
++	struct zx279133_woe *woe = h ? h->woe : NULL;
++
++	if (!woe || !woe->attached)
++		return -EOPNOTSUPP;
++	return zx279133_flow_offload_setup_tc(woe->eth, ndev, type, type_data);
++}
++EXPORT_SYMBOL_GPL(zx279133_woe_setup_tc);
++
++#ifdef CONFIG_DEBUG_FS
++/* Correlate the recycled payload with an actual WFDMA descriptor. This
++ * runs only on a debugfs read. Both rings are owned by the attached devices
++ * and their dimensions and DMA mappings were checked at attach time.
++ */
++static void woe_show_txwi(struct seq_file *s, struct zx279133_woe *woe, u32 addr)
++{
++	const struct zx279133_woe_desc *ring = woe->cfg.tx_desc_va;
++	size_t limit = ZX279133_WOE_TX_TOKEN_COUNT * ZX279133_WOE_TXWI_STRIDE;
++	unsigned int i;
++
++	for (i = 0; i < woe->cfg.tx_ndesc; i++) {
++		u32 offset, words[19], j;
++		const __le32 *txwi;
++
++		if (le32_to_cpu(READ_ONCE(ring[i].buf1)) != addr)
++			continue;
++		offset = le32_to_cpu(READ_ONCE(ring[i].buf0)) -
++			 lower_32_bits(woe->txwi_ring_dma);
++		if (offset > limit - sizeof(words) || !IS_ALIGNED(offset, 4))
++			continue;
++		dma_rmb();
++		txwi = woe->txwi_ring + offset;
++		for (j = 0; j < ARRAY_SIZE(words); j++)
++			words[j] = le32_to_cpu(READ_ONCE(txwi[j]));
++		seq_printf(s, "eg_slot=%u ctrl=%08x wi0=%08x wi1=%08x wi2=%08x wi3=%08x txp_flags=%04x token=%u dma_match=%d txp_len=%u\n",
++			   i, le32_to_cpu(READ_ONCE(ring[i].ctrl)), words[0], words[1],
++			   words[2], words[3], words[8] & 0xffff, words[8] >> 16,
++			   words[10] == addr, words[16] & 0xffff);
++		break;
++	}
++}
++
++/* Read only a recent recycled header in our coherent pool. Capture is
++ * advisory: the device may reuse the buffer while debugfs is being read.
++ * Never follow a device-supplied address outside an allocated chunk.
++ */
++static void woe_show_last_tx(struct seq_file *s, struct zx279133_woe *woe)
++{
++	u32 addr = READ_ONCE(woe->last_payload);
++	unsigned int i;
++
++	for (i = 0; addr && i < ARRAY_SIZE(woe->bp_chunks); i++) {
++		u32 offset = addr - lower_32_bits(woe->bp_chunk_dma[i]);
++		const u8 *p;
++		u8 header[ETH_HLEN + 20];
++
++		if (!woe->bp_chunks[i] || offset >= ZX279133_WOE_TX_BP_CHUNK_SZ ||
++		    offset % ZX279133_WOE_TX_BP_BUF_SZ)
++			continue;
++		p = woe->bp_chunks[i] + offset;
++		memcpy(header, p, sizeof(header));
++		seq_printf(s, "recent_tx_da=%pM sa=%pM proto=%04x",
++			   header, header + ETH_ALEN, get_unaligned_be16(header + 12));
++		if (get_unaligned_be16(header + 12) == ETH_P_IP)
++			seq_printf(s, " src=%pI4 dst=%pI4 ttl=%u ip_len=%u",
++				   header + 26, header + 30, header[22],
++				   get_unaligned_be16(header + 16));
++		if (get_unaligned_be16(header + 12) == ETH_P_IP && header[14] == 0x45 &&
++		    (header[23] == IPPROTO_TCP || header[23] == IPPROTO_UDP)) {
++			size_t len = get_unaligned_be16(header + 16);
++
++			if (len >= 28 && len <= ZX279133_WOE_TX_BP_BUF_SZ - ETH_HLEN) {
++				const u8 *l4 = p + ETH_HLEN + 20;
++				__sum16 sum = csum_tcpudp_magic(get_unaligned((__be32 *)(header + 26)),
++							get_unaligned((__be32 *)(header + 30)),
++							len - 20, header[23], csum_partial(l4, len - 20, 0));
++				seq_printf(s, " sport=%u dport=%u ip_csum_ok=%d l4_csum_ok=%d",
++					   get_unaligned_be16(l4), get_unaligned_be16(l4 + 2),
++					   !ip_compute_csum(header + ETH_HLEN, 20), !sum);
++			}
++		}
++		seq_putc(s, '\n');
++		woe_show_txwi(s, woe, addr);
++		break;
++	}
++}
++
++static int zx279133_woe_debugfs_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_woe *woe = s->private;
++	void __iomem *idm = woe->eth->base + ZX279133_IDM_BASE;
++
++	mutex_lock(&woe->lock);
++	seq_printf(s, "attached=%u rx_active=%u vif_bound=%u sta_bound=%u ba_active=%u rx_poll_ticks=%u\n",
++		   woe->attached, woe->rx_active, woe->vif_bound,
++		   woe->sta_bound, woe->ba_active, woe->rx_poll_ticks);
++	if (woe->attached) {
++		unsigned int i;
++
++		seq_printf(s, "rx_ba_tid=%u sta_wcid=%u reorder_origins=%u reason62=",
++			   woe->ba_tid, woe->sta_wcid, READ_ONCE(woe->reorder_origins));
++		for (i = 0; i < ARRAY_SIZE(woe->origin_reason); i++) {
++			u32 count = READ_ONCE(woe->origin_reason[i]);
++
++			if (count)
++				seq_printf(s, " %02x/%u", i, count);
++		}
++		seq_putc(s, '\n');
++		seq_printf(s, "rx_refill=reorder returned=%u delivered=%u retained=%u invalid=%u unknown_dma=%u status=",
++			   READ_ONCE(woe->reorder_returned), READ_ONCE(woe->reorder_delivered),
++			   READ_ONCE(woe->reorder_deferred), READ_ONCE(woe->reorder_bad),
++			   READ_ONCE(woe->reorder_missed));
++		for (i = 0; i < ARRAY_SIZE(woe->reorder_status); i++)
++			if (READ_ONCE(woe->reorder_status[i]))
++				seq_printf(s, " %x/%u", i, READ_ONCE(woe->reorder_status[i]));
++		seq_putc(s, '\n');
++		woe_show_last_tx(s, woe);
++		seq_printf(s, "radio_didx=%u tx_ring_size=%u txwi_d0=%08x d1=%08x d3=%08x\n",
++			   readl(woe->cfg.tx_dma_idx_reg), woe->cfg.tx_ndesc,
++			   woe->peer_txwi[0], woe->peer_txwi[1], woe->peer_txwi[3]);
++		seq_printf(s, "global=0x%08x rx_en=0x%08x rx_wr=%u rx_rd=%u rx_head=%u cpu_dmad_wr=%u cpu_dmad_rd=%u\n",
++			   woe_rd(woe, ZX279133_WOE_REG_GLOBAL),
++			   woe_rd(woe, ZX279133_WOE_REG_RX_ENABLE),
++			   woe_rd(woe, ZX279133_WOE_REG_RX_WR),
++			   woe_rd(woe, ZX279133_WOE_REG_RX_RD),
++			   woe->rx_head,
++			   woe_rd(woe, ZX279133_WOE_REG_CPUDMAD_WR),
++			   woe_rd(woe, ZX279133_WOE_REG_CPUDMAD_RD));
++		seq_printf(s, "bp_wr=%u bp_rd=%u token_wr=%u token_rd=%u eg_wr=%u eg_rd=%u eg_seen=%u txdmad_wr=%u txdmad_rd=%u\n",
++			   woe_rd(woe, ZX279133_WOE_REG_BP_WR),
++			   woe_rd(woe, ZX279133_WOE_REG_BP_RD),
++			   woe_rd(woe, ZX279133_WOE_REG_TOKEN_WR),
++			   woe_rd(woe, ZX279133_WOE_REG_TOKEN_RD),
++			   woe_rd(woe, ZX279133_WOE_REG_EG_REPORT_WR),
++			   woe_rd(woe, ZX279133_WOE_REG_EG_REPORT_RD),
++			   woe->eg_seen,
++			   woe_rd(woe, ZX279133_WOE_REG_TXDMAD_WR),
++			   woe_rd(woe, ZX279133_WOE_REG_TXDMAD_RD));
++		seq_printf(s, "idm_rls3_cnt=%u idm_q16_17=0x%08x idm_mask=0x%08x\n",
++			   readl(idm + ZX279133_WOE_IDM_RLS3_CNT),
++			   readl(idm + ZX279133_WOE_IDM_Q16_17_CNT),
++			   readl(idm + ZX279133_IDM_INT_MASK));
++	}
++	seq_printf(s, "rls_irq=%lld rls_bufs=%lld rls_misses=%lld idm_irq=%lld origin=%lld origin_oom=%lld trap_skb=%lld sa_learns=%lld tx_free=%lld\n",
++		   atomic64_read(&woe->stat_rls_irq),
++		   atomic64_read(&woe->stat_rls_bufs),
++		   atomic64_read(&woe->stat_rls_misses),
++		   atomic64_read(&woe->stat_idm_irq),
++		   atomic64_read(&woe->stat_idm_origin),
++		   atomic64_read(&woe->stat_idm_origin_oom),
++		   atomic64_read(&woe->stat_idm_trap_skb),
++		   atomic64_read(&woe->stat_sa_learns),
++		   atomic64_read(&woe->stat_tx_free));
++	mutex_unlock(&woe->lock);
++	return 0;
++}
++
++static int zx279133_woe_debugfs_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, zx279133_woe_debugfs_show, inode->i_private);
++}
++
++static ssize_t zx279133_woe_debugfs_write(struct file *file,
++					  const char __user *user,
++					  size_t len, loff_t *off)
++{
++	struct seq_file *s = file->private_data;
++	struct zx279133_woe *woe = s->private;
++	char buf[32];
++	u32 ticks;
++	int ret;
++
++	if (!len || len >= sizeof(buf) || copy_from_user(buf, user, len))
++		return -EINVAL;
++	buf[len] = '\0';
++	ret = kstrtou32(strim(buf), 0, &ticks);
++	if (ret || !ticks || ticks > 0x7fffffffU)
++		return -EINVAL;
++
++	mutex_lock(&woe->lock);
++	woe->rx_poll_ticks = ticks;
++	if (woe->rx_active)
++		woe_wr(woe, ZX279133_WOE_REG_RX_WRP_TIMER, BIT(31) | ticks);
++	mutex_unlock(&woe->lock);
++	return len;
++}
++
++static const struct file_operations zx279133_woe_fops = {
++	.open		= zx279133_woe_debugfs_open,
++	.read		= seq_read,
++	.write		= zx279133_woe_debugfs_write,
++	.llseek		= seq_lseek,
++	.release	= single_release,
++};
++#endif
++
++int zx279133_woe_init(struct zx279133_eth *eth)
++{
++	struct zx279133_woe *woe;
++
++	if (!eth || !eth->port || !eth->port->direct)
++		return 0;
++
++	woe = kzalloc(sizeof(*woe), GFP_KERNEL);
++	if (!woe)
++		return -ENOMEM;
++
++	woe->eth = eth;
++	woe->handle.woe = woe;
++	woe->rx_poll_ticks = 4096U;
++	mutex_init(&woe->lock);
++	spin_lock_init(&woe->tx_reclaim_lock);
++	spin_lock_init(&woe->rx_ring_lock);
++	INIT_LIST_HEAD(&woe->sa_lru);
++
++	woe->napi_ndev = alloc_netdev_dummy(0);
++	if (!woe->napi_ndev) {
++		kfree(woe);
++		return -ENOMEM;
++	}
++	woe->learn_wq = alloc_ordered_workqueue("zx279133-woe-sa", 0);
++	if (!woe->learn_wq) {
++		free_netdev(woe->napi_ndev);
++		kfree(woe);
++		return -ENOMEM;
++	}
++
++#ifdef CONFIG_DEBUG_FS
++	woe->debugfs = debugfs_create_file("zx279133-woe", 0600, NULL, woe,
++					   &zx279133_woe_fops);
++#endif
++
++	mutex_lock(&zx279133_woe_global_lock);
++	g_zx279133_woe = woe;
++	eth->woe = woe;
++	mutex_unlock(&zx279133_woe_global_lock);
++
++	return 0;
++}
++
++void zx279133_woe_remove(struct zx279133_eth *eth)
++{
++	struct zx279133_woe *woe;
++
++	if (!eth)
++		return;
++
++	mutex_lock(&zx279133_woe_global_lock);
++	woe = eth->woe;
++	if (!woe) {
++		mutex_unlock(&zx279133_woe_global_lock);
++		return;
++	}
++	if (g_zx279133_woe == woe)
++		g_zx279133_woe = NULL;
++	eth->woe = NULL;
++	mutex_unlock(&zx279133_woe_global_lock);
++
++	zx279133_woe_detach(&woe->handle);
++#ifdef CONFIG_DEBUG_FS
++	debugfs_remove(woe->debugfs);
++#endif
++	destroy_workqueue(woe->learn_wq);
++	free_netdev(woe->napi_ndev);
++	kfree(woe);
++}
+diff --git a/drivers/net/ethernet/zte/zx279133.h b/drivers/net/ethernet/zte/zx279133.h
+index 190495f1f10ded88bcbdd03ab897982627eede1c..30cc49675b7df715ea65c7708d1d196c91fb5cb7 100644
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -33,6 +33,11 @@
+ #define ZX279133_TX_RECLAIM_DELAY_MS	10
+ #define ZX279133_DATAPATH_USER_WAN	BIT(0)
+ #define ZX279133_DATAPATH_USER_LAN	BIT(1)
++/* The three internal SMACs have one-based indices. */
++#define ZX279133_F7615_SMAC_COUNT	3
++#define ZX279133_DATAPATH_USER_SMAC(index)	BIT(1 + (index))
++#define ZX279133_DATAPATH_USER_WOE	BIT(2 + ZX279133_F7615_SMAC_COUNT)
++#define ZX279133_WOE_VPORT		27
+ #define zx279133_tx_selector		0x0f
+ #define zx279133_tx_pon_control		0x08000000
+ #define zx279133_tx_word4_bit23		0
+@@ -560,6 +565,7 @@ static_assert(ZX279133_BMU_BPPE_SIZE +
+ 
+ struct zx279133_eth;
+ struct zx279133_flow_offload;
++struct zx279133_woe;
+ 
+ struct zx279133_rx_stats {
+ 	struct u64_stats_sync syncp;
+@@ -640,7 +646,13 @@ struct zx279133_eth {
+ 	struct device *dev;
+ 	struct net_device *ndev;
+ 	struct net_device *lan_ndev;
+-	struct net_device __rcu *smacs[3];
++	struct net_device __rcu *smacs[ZX279133_F7615_SMAC_COUNT];
++	struct net_device __rcu *woe_ndev;
++	struct zx279133_woe *woe;
++	u16 woe_vport;
++	bool woe_wan_mode;
++	u8 woe_mac[ETH_ALEN];
++	bool woe_mac_valid;
+ 	bool smac_enabled;
+ 	/*
+ 	 * LAN ports switched to WAN-type in the PPU, one bit per transport VID
+@@ -868,6 +880,10 @@ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
+ int zx279133_wan_port_bringup(struct zx279133_eth *eth);
+ void zx279133_program_spa_uc_macs(struct zx279133_eth *eth);
+ int zx279133_lan_vport_wan_set(struct zx279133_eth *eth, u16 vport, bool wan);
++int zx279133_woe_vport_prepare(struct zx279133_eth *eth, u16 vport, bool wan);
++void zx279133_program_spa_woe_mac(struct zx279133_eth *eth, const u8 *addr);
++int zx279133_eram_read(struct zx279133_eth *eth, u32 block, u32 *data);
++int zx279133_eram_write(struct zx279133_eth *eth, u32 block, const u32 *data);
+ void zx279133_rx_mode_work(struct work_struct *work);
+ void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth,
+ 				  const unsigned char *addr);
+@@ -893,6 +909,14 @@ int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
+ int zx279133_flow_offload_init(struct zx279133_eth *eth);
+ void zx279133_flow_offload_flush(struct zx279133_eth *eth);
+ void zx279133_flow_offload_reset(struct zx279133_eth *eth);
++void zx279133_flow_offload_replay_hosts(struct zx279133_eth *eth);
++int zx279133_offload_sdt110_alloc(struct zx279133_eth *eth, const u8 *mac,
++				  u8 *zblock, u8 *zcell, u8 *zaddr,
++				  const u32 *row);
++int zx279133_offload_sdt110_clear(struct zx279133_eth *eth,
++				  u8 zblock, u8 zcell, u8 zaddr);
++int zx279133_offload_router_mac_set(struct zx279133_eth *eth, const u8 *mac,
++				    bool add);
+ bool zx279133_flow_offload_active(struct zx279133_eth *eth);
+ int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
+ 				   struct net_device *ndev,
+@@ -916,6 +940,10 @@ int zx279133_idm_rx_poll(struct napi_struct *napi, int budget);
+ int zx279133_idm_lan_rx_poll(struct napi_struct *napi, int budget);
+ irqreturn_t zx279133_idm_rx_irq(int irq, void *data);
+ irqreturn_t zx279133_idm_local_irq(int irq, void *data);
++struct sk_buff *zx279133_idm_rx_buf_to_skb(struct zx279133_eth *eth,
++					   dma_addr_t dma, u16 len);
++bool zx279133_idm_rx_read_origin(struct zx279133_eth *eth, dma_addr_t dma,
++				 u16 len, void *dst, size_t max_len);
+ int zx279133_idm_rx_prepare(struct zx279133_eth *eth);
+ void zx279133_idm_rx_release(struct zx279133_eth *eth);
+ void zx279133_idm_tx_flush_locked(struct zx279133_eth *eth);
+@@ -960,4 +988,8 @@ extern const struct ethtool_ops zx279133_ethtool_ops;
+ extern const struct net_device_ops zx279133_netdev_ops;
+ extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;
+ 
++int zx279133_woe_init(struct zx279133_eth *eth);
++int zx279133_woe_tx_admit(struct zx279133_eth *eth);
++void zx279133_woe_remove(struct zx279133_eth *eth);
++
+ #endif /* __ZX279133_H__ */
+diff --git a/drivers/net/wireless/mediatek/mt76/dma.c b/drivers/net/wireless/mediatek/mt76/dma.c
+index 9ef073c27f3096e51a57e58750a75dbc6d66488f..86b7d901d99f03304ab7140f2afa56c4d4a16c1c 100644
+--- a/drivers/net/wireless/mediatek/mt76/dma.c
++++ b/drivers/net/wireless/mediatek/mt76/dma.c
+@@ -224,7 +224,7 @@ mt76_dma_sync_idx(struct mt76_dev *dev, struct mt76_queue *q)
+ 		Q_WRITE(q, ring_size, MT_DMA_RRO_EN | q->ndesc);
+ 	else
+ 		Q_WRITE(q, ring_size, q->ndesc);
+-	q->head = Q_READ(q, dma_idx);
++	q->head = q->woe_rd ? readl(q->woe_rd) : Q_READ(q, dma_idx);
+ 	q->tail = q->head;
+ }
+ 
+@@ -350,7 +350,7 @@ mt76_dma_add_buf(struct mt76_dev *dev, struct mt76_queue *q,
+ 		idx = q->head;
+ 		next = (q->head + 1) % q->ndesc;
+ 
+-		desc = &q->desc[idx];
++		desc = q->woe_desc ? &q->woe_desc[idx] : &q->desc[idx];
+ 		entry = &q->entry[idx];
+ 
+ 		if (buf[0].skip_unmap)
+@@ -423,7 +423,9 @@ static void
+ mt76_dma_kick_queue(struct mt76_dev *dev, struct mt76_queue *q)
+ {
+ 	wmb();
+-	if (mt76_queue_is_emi(q))
++	if (q->woe_kick)
++		writel(q->head, q->woe_kick);
++	else if (mt76_queue_is_emi(q))
+ 		*q->emi_cpu_idx = cpu_to_le16(q->head);
+ 	else
+ 		Q_WRITE(q, cpu_idx, q->head);
+@@ -442,7 +444,7 @@ mt76_dma_tx_cleanup(struct mt76_dev *dev, struct mt76_queue *q, bool flush)
+ 	if (flush)
+ 		last = -1;
+ 	else
+-		last = Q_READ(q, dma_idx);
++		last = q->woe_rd ? readl(q->woe_rd) : Q_READ(q, dma_idx);
+ 
+ 	while (q->queued > 0 && q->tail != last) {
+ 		mt76_dma_tx_cleanup_idx(dev, q, q->tail, &entry);
+@@ -454,7 +456,7 @@ mt76_dma_tx_cleanup(struct mt76_dev *dev, struct mt76_queue *q, bool flush)
+ 		}
+ 
+ 		if (!flush && q->tail == last)
+-			last = Q_READ(q, dma_idx);
++			last = q->woe_rd ? readl(q->woe_rd) : Q_READ(q, dma_idx);
+ 	}
+ 	spin_unlock_bh(&q->cleanup_lock);
+ 
+@@ -1062,6 +1064,10 @@ int mt76_dma_rx_poll(struct napi_struct *napi, int budget)
+ 
+ 	dev = mt76_priv(napi->dev);
+ 	qid = napi - dev->napi;
++	if (dev->q_rx[qid].woe_rx) {
++		napi_complete_done(napi, 0);
++		return 0;
++	}
+ 
+ 	rcu_read_lock();
+ 
+@@ -1154,8 +1160,10 @@ void mt76_dma_cleanup(struct mt76_dev *dev)
+ 	int i;
+ 
+ 	mt76_worker_disable(&dev->tx_worker);
+-	napi_disable(&dev->tx_napi);
+-	netif_napi_del(&dev->tx_napi);
++	if (dev->tx_napi.dev) {
++		napi_disable(&dev->tx_napi);
++		netif_napi_del(&dev->tx_napi);
++	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
+ 		struct mt76_phy *phy = dev->phys[i];
+@@ -1174,7 +1182,8 @@ void mt76_dma_cleanup(struct mt76_dev *dev)
+ 	mt76_for_each_q_rx(dev, i) {
+ 		struct mt76_queue *q = &dev->q_rx[i];
+ 
+-		netif_napi_del(&dev->napi[i]);
++		if (dev->napi[i].dev)
++			netif_napi_del(&dev->napi[i]);
+ 		mt76_dma_rx_cleanup(dev, q);
+ 
+ 		page_pool_destroy(q->page_pool);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt76.h b/drivers/net/wireless/mediatek/mt76/mt76.h
+index 125ac1eb2d541bafb25ebf387e0880d576a29ba2..00f10eadb29263d5d53cccf5410371b2c91409e6 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt76.h
++++ b/drivers/net/wireless/mediatek/mt76/mt76.h
+@@ -252,6 +252,11 @@ struct mt76_queue {
+ 	dma_addr_t desc_dma;
+ 	struct sk_buff *rx_head;
+ 	struct page_pool *page_pool;
++
++	struct mt76_desc *woe_desc;
++	void __iomem *woe_kick;
++	void __iomem *woe_rd;
++	bool woe_rx;
+ };
+ 
+ struct mt76_mcu_ops {
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/dma.c b/drivers/net/wireless/mediatek/mt76/mt7915/dma.c
+index 009ef713f437983a0676ed5d4d951a9efcb305e8..87e9f052bf2322a9ed1b9b9110ec1fd5f2c4ea6f 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/dma.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/dma.c
+@@ -3,8 +3,96 @@
+ 
+ #include "mt7915.h"
+ #include "../dma.h"
++#include <linux/pci.h>
++#include <linux/soc/zte/zx279133-woe.h>
+ #include "mac.h"
+ 
++
++static void *mt7915_woe_alloc_rx_buf(void *ctx, dma_addr_t *dma)
++{
++	struct mt7915_dev *dev = ctx;
++	struct mt76_queue *q = &dev->mt76.q_rx[MT_RXQ_BAND1];
++	int offset;
++	void *buf;
++
++	buf = mt76_get_page_pool_buf(q, &offset, q->buf_size);
++	if (!buf)
++		return NULL;
++	*dma = page_pool_get_dma_addr(virt_to_head_page(buf)) + offset +
++	       q->buf_offset;
++	dma_sync_single_for_device(dev->mt76.dma_dev, *dma,
++				   SKB_WITH_OVERHEAD(q->buf_size) - q->buf_offset,
++				   page_pool_get_dma_dir(q->page_pool));
++	return buf;
++}
++
++static void mt7915_woe_free_rx_buf(void *ctx, void *buf)
++{
++	mt76_put_page_pool_buf(buf, false);
++}
++
++static void mt7915_woe_deliver_origin(void *ctx, void *buf, u32 len, u32 info)
++{
++	struct mt7915_dev *dev = ctx;
++	struct mt76_dev *mdev = &dev->mt76;
++	struct mt76_queue *q = &mdev->q_rx[MT_RXQ_BAND1];
++	struct page *page = virt_to_head_page(buf);
++	dma_addr_t dma;
++	struct sk_buff *skb;
++
++	dma = page_pool_get_dma_addr(page) + (buf - page_address(page)) +
++	      q->buf_offset;
++	dma_sync_single_for_cpu(mdev->dma_dev, dma,
++				SKB_WITH_OVERHEAD(q->buf_size) - q->buf_offset,
++				page_pool_get_dma_dir(q->page_pool));
++
++	if (len + q->buf_offset > SKB_WITH_OVERHEAD(q->buf_size))
++		goto drop;
++	if (mdev->drv->rx_check &&
++	    !mdev->drv->rx_check(mdev, buf + q->buf_offset, len))
++		goto drop;
++
++	skb = napi_build_skb(buf, q->buf_size);
++	if (!skb)
++		goto drop;
++
++	skb_reserve(skb, q->buf_offset);
++	skb_mark_for_recycle(skb);
++	*(u32 *)skb->cb = info;
++	__skb_put(skb, len);
++
++	rcu_read_lock();
++	mdev->drv->rx_skb(mdev, MT_RXQ_BAND1, skb, &info);
++	mt76_rx_poll_complete(mdev, MT_RXQ_BAND1, NULL);
++	rcu_read_unlock();
++	return;
++
++drop:
++	mt76_put_page_pool_buf(buf, false);
++}
++
++static const struct zx279133_woe_ops mt7915_woe_ops = {
++	.alloc_rx_buf = mt7915_woe_alloc_rx_buf,
++	.free_rx_buf = mt7915_woe_free_rx_buf,
++	.deliver_origin = mt7915_woe_deliver_origin,
++};
++
++static void mt7915_woe_register_rx_ring(struct mt7915_dev *dev)
++{
++	struct mt76_queue *q = &dev->mt76.q_rx[MT_RXQ_BAND1];
++	int i;
++
++	for (i = 0; i < q->ndesc; i++) {
++		if (!q->entry[i].buf)
++			continue;
++		if (!zx279133_woe_rx_register_buf(dev->woe,
++						  q->entry[i].dma_addr[0],
++						  q->entry[i].buf))
++			q->entry[i].buf = NULL;
++	}
++	q->queued = 0;
++}
++
+ static int
+ mt7915_init_tx_queues(struct mt7915_phy *phy, int idx, int n_desc, int ring_base)
+ {
+@@ -303,7 +391,7 @@ int mt7915_dma_start(struct mt7915_dev *dev, bool reset, bool wed_reset)
+ 	if (!dev->phy.mt76->band_idx)
+ 		irq_mask |= MT_INT_BAND0_RX_DONE;
+ 
+-	if (dev->dbdc_support || dev->phy.mt76->band_idx)
++	if ((dev->dbdc_support || dev->phy.mt76->band_idx) && !dev->woe)
+ 		irq_mask |= MT_INT_BAND1_RX_DONE;
+ 
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed) && wed_reset) {
+@@ -325,6 +413,11 @@ int mt7915_dma_start(struct mt7915_dev *dev, bool reset, bool wed_reset)
+ 
+ 	irq_mask = reset ? MT_INT_MCU_CMD : irq_mask;
+ 
++	if (dev->woe) {
++		zx279133_woe_ser_resume(dev->woe, mdev->q_rx[MT_RXQ_BAND1].head);
++		zx279133_woe_rx_start(dev->woe, mdev->q_rx[MT_RXQ_BAND1].head);
++	}
++
+ 	mt7915_irq_enable(dev, irq_mask);
+ 	mt7915_irq_disable(dev, 0);
+ 
+@@ -405,6 +498,39 @@ static int mt7915_dma_enable(struct mt7915_dev *dev, bool reset)
+ 	return mt7915_dma_start(dev, reset, true);
+ }
+ 
++/* Pause both writers of the host ring cursors while WOE latches a peer.
++ * The transport resets its CPU read pointer to zero on the TX enable edge.
++ */
++static bool mt7915_woe_pause_tx(void *priv)
++{
++	struct mt76_phy *phy = priv;
++	struct mt76_queue *q = phy->q_tx[MT_TXQ_BE];
++
++	phy->dev->queue_ops->tx_cleanup(phy->dev, q, false);
++	spin_lock_bh(&q->lock);
++	if (!spin_trylock(&q->cleanup_lock))
++		goto unlock;
++	if (!q->queued && q->tail == q->head)
++		return true;
++	spin_unlock(&q->cleanup_lock);
++unlock:
++	spin_unlock_bh(&q->lock);
++	return false;
++}
++
++static void mt7915_woe_resume_tx(void *priv, bool rebased)
++{
++	struct mt76_phy *phy = priv;
++	struct mt76_queue *q = phy->q_tx[MT_TXQ_BE];
++
++	if (rebased) {
++		q->head = 0;
++		q->tail = 0;
++	}
++	spin_unlock(&q->cleanup_lock);
++	spin_unlock_bh(&q->lock);
++}
++
+ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ {
+ 	struct mt76_dev *mdev = &dev->mt76;
+@@ -578,6 +704,65 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	if (is_mt7916(mdev) && !mtk_wed_device_active(&mdev->mmio.wed) &&
++	    dev_is_pci(mdev->dev) && phy2) {
++		struct pci_dev *pdev = to_pci_dev(mdev->dev);
++		struct mt76_queue *q_tx = phy2->mt76->q_tx[MT_TXQ_BE];
++		struct mt76_queue *q_rx = &mdev->q_rx[MT_RXQ_BAND1];
++		resource_size_t bar = pci_resource_start(pdev, 0);
++		struct zx279133_woe_attach_cfg cfg = {
++			.wifi_dev = mdev->dma_dev,
++			.band_idx = MT_BAND1,
++			.tx_desc_dma = q_tx->desc_dma,
++			.tx_desc_va = q_tx->desc,
++			.tx_priv = phy2->mt76,
++			.pause_tx = mt7915_woe_pause_tx,
++			.resume_tx = mt7915_woe_resume_tx,
++			.tx_ndesc = q_tx->ndesc,
++			.tx_cpu_idx_phys = lower_32_bits(bar +
++				((void __iomem *)&q_tx->regs->cpu_idx - mdev->mmio.regs)),
++			.tx_dma_idx_reg = &q_tx->regs->dma_idx,
++			.rx_desc_dma = q_rx->desc_dma,
++			.rx_desc_va = q_rx->desc,
++			.rx_ndesc = q_rx->ndesc,
++			.rx_buf_size = q_rx->buf_size,
++			.rx_buf_offset = q_rx->buf_offset,
++			.rx_dma_idx_phys = lower_32_bits(bar +
++				((void __iomem *)&q_rx->regs->dma_idx - mdev->mmio.regs)),
++			.rx_cpu_idx_reg = &q_rx->regs->cpu_idx,
++			.ops = &mt7915_woe_ops,
++			.ops_ctx = dev,
++		};
++		struct zx279133_woe_handle *woe;
++
++		woe = zx279133_woe_attach(&cfg);
++		if (IS_ERR(woe)) {
++			mt76_dma_cleanup(mdev);
++			return PTR_ERR(woe);
++		}
++		if (woe) {
++			void *tx_va;
++			dma_addr_t tx_dma;
++			u32 tx_ndesc;
++			void __iomem *kick_reg, *rd_reg;
++
++			if (zx279133_woe_get_cpu_tx_ring(woe, &tx_va, &tx_dma,
++							 &tx_ndesc, &kick_reg,
++							 &rd_reg)) {
++				zx279133_woe_detach(woe);
++			} else {
++				dev->woe = woe;
++				mdev->token_size = MT7915_HW_TOKEN_SIZE;
++				q_tx->woe_desc = tx_va;
++				q_tx->woe_kick = kick_reg;
++				q_tx->woe_rd = rd_reg;
++				q_rx->woe_rx = true;
++				napi_disable(&mdev->napi[MT_RXQ_BAND1]);
++				mt7915_woe_register_rx_ring(dev);
++			}
++		}
++	}
++
+ 	netif_napi_add_tx(dev->mt76.tx_napi_dev, &dev->mt76.tx_napi,
+ 			  mt7915_poll_tx);
+ 	napi_enable(&dev->mt76.tx_napi);
+@@ -603,6 +788,9 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.q_mcu); i++)
+ 		mt76_queue_tx_cleanup(dev, dev->mt76.q_mcu[i], true);
+ 
++	if (dev->woe)
++		zx279133_woe_rx_flush_bufs(dev->woe);
++
+ 	mt76_for_each_q_rx(&dev->mt76, i)
+ 		mt76_queue_rx_cleanup(dev, &dev->mt76.q_rx[i]);
+ 
+@@ -638,6 +826,9 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
+ 	mt76_for_each_q_rx(&dev->mt76, i)
+ 		mt76_queue_rx_reset(dev, i);
+ 
++	if (dev->woe)
++		mt7915_woe_register_rx_ring(dev);
++
+ 	if (mtk_wed_device_active(wed) && is_mt7915(&dev->mt76))
+ 		mt76_rmw(dev, MT_WFDMA0_EXT0_CFG, MT_WFDMA0_EXT0_RXWB_KEEP,
+ 			 MT_WFDMA0_EXT0_RXWB_KEEP);
+@@ -650,6 +841,10 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
+ void mt7915_dma_cleanup(struct mt7915_dev *dev)
+ {
+ 	mt7915_dma_disable(dev, true);
++	if (dev->woe) {
++		zx279133_woe_detach(dev->woe);
++		dev->woe = NULL;
++	}
+ 
+ 	mt76_dma_cleanup(&dev->mt76);
+ }
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/init.c b/drivers/net/wireless/mediatek/mt76/mt7915/init.c
+index d2b163a5fce5ba97b38bc217a54d35084845381f..dc31732449e38f72d25e5cfe0f8f664ac0f0cb53 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/init.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/init.c
+@@ -361,7 +361,8 @@ mt7915_init_wiphy(struct mt7915_phy *phy)
+ 	hw->max_tx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF_HE;
+ 	hw->netdev_features = NETIF_F_RXCSUM;
+ 
+-	if (mtk_wed_device_active(&mdev->mmio.wed))
++	if (mtk_wed_device_active(&mdev->mmio.wed) ||
++	    (dev->woe && phy->mt76->band_idx == MT_BAND1))
+ 		hw->netdev_features |= NETIF_F_HW_TC;
+ 
+ 	hw->radiotap_timestamp.units_pos =
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+index 9d2d859aa1f3a897b54f85ddc132691dba93513d..117c8f38b42228a267f82daa33a1bd8614a8b17e 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -4,6 +4,7 @@
+ #include <linux/etherdevice.h>
+ #include <linux/timekeeping.h>
+ #include "coredump.h"
++#include <linux/soc/zte/zx279133-woe.h>
+ #include "mt7915.h"
+ #include "../dma.h"
+ #include "mac.h"
+@@ -858,6 +859,9 @@ mt7915_mac_tx_free_prepare(struct mt7915_dev *dev)
+ 	struct mt76_dev *mdev = &dev->mt76;
+ 	struct mt76_phy *mphy_ext = mdev->phys[MT_BAND1];
+ 
++	if (dev->woe)
++		zx279133_woe_tx_update_consumer(dev->woe);
++
+ 	/* clean DMA queues and unmap buffers first */
+ 	mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[MT_TXQ_PSD], false);
+ 	mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[MT_TXQ_BE], false);
+@@ -964,6 +968,10 @@ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
+ 				msdu = FIELD_GET(MT_TX_FREE_MSDU_ID, info);
+ 			}
+ 			count++;
++			if (dev->woe && msdu >= ZX279133_WOE_TX_TOKEN_BASE) {
++				zx279133_woe_tx_free_notify(dev->woe, msdu);
++				continue;
++			}
+ 			txwi = mt76_token_release(mdev, msdu, &wake);
+ 			if (!txwi) {
+ 				mt7915_external_token_done(mdev, msdu);
+@@ -998,6 +1006,10 @@ mt7915_mac_tx_free_v0(struct mt7915_dev *dev, void *data, int len)
+ 		struct mt76_txwi_cache *txwi;
+ 		u16 msdu = le16_to_cpu(info[i]);
+ 
++		if (dev->woe && msdu >= ZX279133_WOE_TX_TOKEN_BASE) {
++			zx279133_woe_tx_free_notify(dev->woe, msdu);
++			continue;
++		}
+ 		txwi = mt76_token_release(mdev, msdu, &wake);
+ 		if (!txwi) {
+ 			mt7915_external_token_done(mdev, msdu);
+@@ -1553,8 +1565,12 @@ void mt7915_mac_reset_work(struct work_struct *work)
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
+-	mt76_for_each_q_rx(&dev->mt76, i)
+-		napi_disable(&dev->mt76.napi[i]);
++	if (dev->woe)
++		zx279133_woe_ser_pause(dev->woe);
++	mt76_for_each_q_rx(&dev->mt76, i) {
++		if (!dev->mt76.q_rx[i].woe_rx)
++			napi_disable(&dev->mt76.napi[i]);
++	}
+ 	napi_disable(&dev->mt76.tx_napi);
+ 
+ 
+@@ -1585,12 +1601,14 @@ void mt7915_mac_reset_work(struct work_struct *work)
+ 		clear_bit(MT76_RESET, &phy2->mt76->state);
+ 
+ 	mt76_for_each_q_rx(&dev->mt76, i) {
+-		napi_enable(&dev->mt76.napi[i]);
++		if (!dev->mt76.q_rx[i].woe_rx)
++			napi_enable(&dev->mt76.napi[i]);
+ 	}
+ 
+ 	local_bh_disable();
+ 	mt76_for_each_q_rx(&dev->mt76, i) {
+-		napi_schedule(&dev->mt76.napi[i]);
++		if (!dev->mt76.q_rx[i].woe_rx)
++			napi_schedule(&dev->mt76.napi[i]);
+ 	}
+ 	local_bh_enable();
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/main.c b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+index 6f594677474b0f88d6fde98a8bf65e42fad7c89e..9cd495ac348b927e056f6bd4d31fd1bf7ef79d9c 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/main.c
+@@ -5,6 +5,9 @@
+ #include <linux/platform_device.h>
+ #include <linux/pci.h>
+ #include <linux/module.h>
++#include <linux/soc/zte/zx279133-woe.h>
++#include <linux/unaligned.h>
++#include "../mt76_connac2_mac.h"
+ #include "mt7915.h"
+ #include "mcu.h"
+ 
+@@ -108,6 +111,54 @@ static int mt7915_start(struct ieee80211_hw *hw)
+ 	return ret;
+ }
+ 
++
++static void mt7915_woe_sync_sta_txwi(struct mt7915_dev *dev,
++				     struct ieee80211_vif *vif,
++				     struct ieee80211_sta *sta)
++{
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct mt76_connac_fw_txp *txp;
++	struct ieee80211_tx_info *info;
++	struct sk_buff *skb;
++	__le32 tx[19] = {};
++	u32 words[19];
++	unsigned int i;
++
++	if (!dev->woe || dev->mt76.drv->txwi_size != sizeof(tx))
++		return;
++
++	skb = alloc_skb(ETH_HLEN, GFP_KERNEL);
++	if (!skb)
++		return;
++
++	skb_put_zero(skb, ETH_HLEN);
++	put_unaligned_be16(ETH_P_IP, skb->data + 12);
++	skb_set_queue_mapping(skb, IEEE80211_AC_BE);
++	info = IEEE80211_SKB_CB(skb);
++	info->flags = IEEE80211_TX_CTL_HW_80211_ENCAP;
++	info->hw_queue = FIELD_PREP(MT_TX_HW_QUEUE_PHY, MT_BAND1);
++	info->control.vif = vif;
++
++	mt76_connac2_mac_write_txwi(&dev->mt76, tx, skb, &msta->wcid, NULL,
++				    MT_PACKET_ID_NO_SKB, MT_TXQ_BE, 0);
++	tx[0] &= ~cpu_to_le32(MT_TXD0_TX_BYTES);
++	if (msta->wcid.hw_key_idx != 0xff)
++		tx[3] |= cpu_to_le32(MT_TXD3_PROTECT_FRAME);
++	txp = (void *)tx + MT_TXD_SIZE;
++	txp->flags = cpu_to_le16(MT_CT_INFO_APPLY_TXD | MT_CT_INFO_FROM_HOST);
++	txp->bss_idx = mvif->mt76.idx;
++	put_unaligned_le16(0x3ff, &txp->rept_wds_wcid);
++	txp->nbuf = 1;
++
++	for (i = 0; i < ARRAY_SIZE(words); i++)
++		words[i] = le32_to_cpu(tx[i]);
++
++	zx279133_woe_sta_add(dev->woe, sta->addr, msta->wcid.idx,
++			     mvif->mt76.idx, words, ARRAY_SIZE(words));
++	kfree_skb(skb);
++}
++
+ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend)
+ {
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+@@ -277,6 +328,17 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
+ 	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_PORT_SECURE, true);
+ 	rcu_assign_pointer(dev->mt76.wcid[idx], &mvif->sta.wcid);
+ 
++	if (dev->woe && phy->mt76->band_idx == MT_BAND1 &&
++	    (vif->type == NL80211_IFTYPE_STATION ||
++	     vif->type == NL80211_IFTYPE_AP)) {
++		struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
++
++		if (wdev && wdev->netdev)
++			zx279133_woe_vif_bind(dev->woe, wdev->netdev, vif->addr,
++					      mvif->mt76.idx,
++					      vif->type == NL80211_IFTYPE_STATION);
++	}
++
+ out:
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+@@ -292,6 +354,13 @@ static void mt7915_remove_interface(struct ieee80211_hw *hw,
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 	int idx = msta->wcid.idx;
+ 
++	if (dev->woe && phy->mt76->band_idx == MT_BAND1) {
++		struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
++
++		if (wdev && wdev->netdev)
++			zx279133_woe_vif_unbind(dev->woe, wdev->netdev);
++	}
++
+ 	mt7915_mcu_add_bss_info(phy, vif, false);
+ 	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
+ 	mt76_wcid_mask_clear(dev->mt76.wcid_mask, mvif->sta.wcid.idx);
+@@ -421,6 +490,9 @@ static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	err = mt76_connac_mcu_add_key(&dev->mt76, vif, &msta->bip,
+ 				      key, MCU_EXT_CMD(STA_REC_UPDATE),
+ 				      &msta->wcid, cmd);
++	if (!err && dev->woe && phy->mt76->band_idx == MT_BAND1 && sta &&
++	    vif->type == NL80211_IFTYPE_STATION)
++		mt7915_woe_sync_sta_txwi(dev, vif, sta);
+ out:
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+@@ -765,6 +837,8 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 	mt7915_mac_wtbl_update(dev, idx,
+ 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+ 	mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_DISCONNECT, true);
++	if (dev->woe && ext_phy && vif->type == NL80211_IFTYPE_STATION)
++		mt7915_woe_sync_sta_txwi(dev, vif, sta);
+ 
+ 	return 0;
+ }
+@@ -870,6 +944,9 @@ void mt7915_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 
++	if (dev->woe && msta->wcid.phy_idx == MT_BAND1)
++		zx279133_woe_sta_del(dev->woe, msta->wcid.idx);
++
+ 	mt7915_mac_wtbl_update(dev, msta->wcid.idx,
+ 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+ 
+@@ -945,11 +1022,16 @@ mt7915_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	mutex_lock(&dev->mt76.mutex);
+ 	switch (action) {
+ 	case IEEE80211_AMPDU_RX_START:
+-		mt76_rx_aggr_start(&dev->mt76, &msta->wcid, tid, ssn,
+-				   params->buf_size);
++		if (!(dev->woe && msta->wcid.phy_idx == MT_BAND1 &&
++		      !zx279133_woe_ba_start(dev->woe, msta->wcid.idx, tid, ssn,
++					     params->buf_size)))
++			mt76_rx_aggr_start(&dev->mt76, &msta->wcid, tid, ssn,
++					   params->buf_size);
+ 		ret = mt7915_mcu_add_rx_ba(dev, params, true);
+ 		break;
+ 	case IEEE80211_AMPDU_RX_STOP:
++		if (dev->woe && msta->wcid.phy_idx == MT_BAND1)
++			zx279133_woe_ba_stop(dev->woe, msta->wcid.idx, tid);
+ 		mt76_rx_aggr_stop(&dev->mt76, &msta->wcid, tid);
+ 		ret = mt7915_mcu_add_rx_ba(dev, params, false);
+ 		break;
+@@ -1713,7 +1795,6 @@ out:
+ 	return ret;
+ }
+ 
+-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ static int
+ mt7915_net_fill_forward_path(struct ieee80211_hw *hw,
+ 			     struct ieee80211_vif *vif,
+@@ -1721,30 +1802,58 @@ mt7915_net_fill_forward_path(struct ieee80211_hw *hw,
+ 			     struct net_device_path_ctx *ctx,
+ 			     struct net_device_path *path)
+ {
+-	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+-	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+-	struct mtk_wed_device *wed = &dev->mt76.mmio.wed;
+ 
+-	if (!mtk_wed_device_active(wed))
+-		return -ENODEV;
++	if (dev->woe && phy->mt76->band_idx == MT_BAND1) {
++		path->type = DEV_PATH_ETHERNET;
++		path->dev = ctx->dev;
++		ctx->dev = NULL;
++		return 0;
++	}
++
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++	{
++		struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++		struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++		struct mtk_wed_device *wed = &dev->mt76.mmio.wed;
+ 
+-	if (msta->wcid.idx > 0xff)
+-		return -EIO;
++		if (!mtk_wed_device_active(wed))
++			return -ENODEV;
+ 
+-	path->type = DEV_PATH_MTK_WDMA;
+-	path->dev = ctx->dev;
+-	path->mtk_wdma.wdma_idx = wed->wdma_idx;
+-	path->mtk_wdma.bss = mvif->mt76.idx;
+-	path->mtk_wdma.wcid = is_mt7915(&dev->mt76) ? msta->wcid.idx : 0x3ff;
+-	path->mtk_wdma.queue = phy != &dev->phy;
++		if (msta->wcid.idx > 0xff)
++			return -EIO;
+ 
+-	ctx->dev = NULL;
++		path->type = DEV_PATH_MTK_WDMA;
++		path->dev = ctx->dev;
++		path->mtk_wdma.wdma_idx = wed->wdma_idx;
++		path->mtk_wdma.bss = mvif->mt76.idx;
++		path->mtk_wdma.wcid = is_mt7915(&dev->mt76) ? msta->wcid.idx : 0x3ff;
++		path->mtk_wdma.queue = phy != &dev->phy;
+ 
+-	return 0;
++		ctx->dev = NULL;
++		return 0;
++	}
++#endif
++	return -ENODEV;
+ }
++
++static int
++mt7915_net_setup_tc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++		    struct net_device *netdev, enum tc_setup_type type,
++		    void *type_data)
++{
++	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++	struct mt7915_phy *phy = mt7915_hw_phy(hw);
++
++	if (dev->woe && phy->mt76->band_idx == MT_BAND1)
++		return zx279133_woe_setup_tc(dev->woe, netdev, type, type_data);
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
++		return mt76_wed_net_setup_tc(hw, vif, netdev, type, type_data);
+ #endif
++	return -EOPNOTSUPP;
++}
+ 
+ static void
+ mt7915_reconfig_complete(struct ieee80211_hw *hw,
+@@ -1811,9 +1920,7 @@ const struct ieee80211_ops mt7915_ops = {
+ 	.sta_add_debugfs = mt7915_sta_add_debugfs,
+ #endif
+ 	.set_radar_background = mt7915_set_radar_background,
+-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ 	.net_fill_forward_path = mt7915_net_fill_forward_path,
+-	.net_setup_tc = mt76_wed_net_setup_tc,
+-#endif
++	.net_setup_tc = mt7915_net_setup_tc,
+ 	.reconfig_complete = mt7915_reconfig_complete,
+ };
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+index f1194d147dc895edaa77721be6c57eec2e38a529..fe4c565b4737c60f01eb82d3b4ac4317fc817d41 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mt7915.h
+@@ -254,6 +254,7 @@ struct mt7915_dev {
+ 
+ 	const struct mt76_bus_ops *bus_ops;
+ 	struct mt7915_phy phy;
++	struct zx279133_woe_handle *woe;
+ 
+ 	/* monitor rx chain configured channel */
+ 	struct cfg80211_chan_def rdd2_chandef;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7915/pci.c b/drivers/net/wireless/mediatek/mt76/mt7915/pci.c
+index 07b0a5766eab7dbdcd019b3648809385ba70d022..c3cadd900e75ec82c5322a3e0a480593fca18f6c 100644
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/pci.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/pci.c
+@@ -7,6 +7,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
++#include <linux/soc/zte/zx279133-woe.h>
+ 
+ #include "mt7915.h"
+ #include "mac.h"
+@@ -128,6 +129,12 @@ static int mt7915_pci_probe(struct pci_dev *pdev,
+ 	if (id->device == 0x7916 || id->device == 0x790a)
+ 		return mt7915_pci_hif2_probe(pdev);
+ 
++	if (id->device == 0x7906) {
++		ret = zx279133_woe_probe_check();
++		if (ret)
++			return ret;
++	}
++
+ 	dev = mt7915_mmio_probe(&pdev->dev, pcim_iomap_table(pdev)[0],
+ 				id->device);
+ 	if (IS_ERR(dev))
+diff --git a/include/linux/soc/zte/zx279133-woe.h b/include/linux/soc/zte/zx279133-woe.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ef73c83faff59fb87727806eb8f622b113d377b
+--- /dev/null
++++ b/include/linux/soc/zte/zx279133-woe.h
+@@ -0,0 +1,167 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __LINUX_SOC_ZTE_ZX279133_WOE_H
++#define __LINUX_SOC_ZTE_ZX279133_WOE_H
++
++#include <linux/dma-mapping.h>
++#include <linux/err.h>
++#include <linux/netdevice.h>
++#include <linux/types.h>
++#include <net/flow_offload.h>
++
++#define ZX279133_WOE_TX_TOKEN_BASE	4096
++#define ZX279133_WOE_TX_TOKEN_COUNT	4096
++
++struct zx279133_woe_handle;
++
++struct zx279133_woe_ops {
++	void *(*alloc_rx_buf)(void *ctx, dma_addr_t *dma);
++	void (*free_rx_buf)(void *ctx, void *buf);
++	void (*deliver_origin)(void *ctx, void *buf, u32 len, u32 info);
++};
++
++struct zx279133_woe_attach_cfg {
++	struct device *wifi_dev;
++	u8 band_idx;
++
++	dma_addr_t tx_desc_dma;
++	const void *tx_desc_va;
++	/* A successful pause holds producer and cleanup locks until resume. */
++	void *tx_priv;
++	bool (*pause_tx)(void *priv);
++	void (*resume_tx)(void *priv, bool rebased);
++	u32 tx_ndesc;
++	u32 tx_cpu_idx_phys;
++	void __iomem *tx_dma_idx_reg;
++
++	dma_addr_t rx_desc_dma;
++	void *rx_desc_va;
++	u32 rx_ndesc;
++	u32 rx_buf_size;
++	u32 rx_buf_offset;
++	u32 rx_dma_idx_phys;
++	void __iomem *rx_cpu_idx_reg;
++
++	const struct zx279133_woe_ops *ops;
++	void *ops_ctx;
++};
++
++#if IS_REACHABLE(CONFIG_ZTE_ZX279133_ETH)
++int zx279133_woe_probe_check(void);
++struct zx279133_woe_handle *
++zx279133_woe_attach(const struct zx279133_woe_attach_cfg *cfg);
++void zx279133_woe_detach(struct zx279133_woe_handle *h);
++int zx279133_woe_get_cpu_tx_ring(struct zx279133_woe_handle *h,
++				 void **desc_va, dma_addr_t *desc_dma,
++				 u32 *ndesc, void __iomem **kick_reg,
++				 void __iomem **rd_reg);
++int zx279133_woe_rx_register_buf(struct zx279133_woe_handle *h,
++				 dma_addr_t dma, void *buf);
++void zx279133_woe_rx_flush_bufs(struct zx279133_woe_handle *h);
++int zx279133_woe_rx_start(struct zx279133_woe_handle *h, u32 init_head);
++int zx279133_woe_vif_bind(struct zx279133_woe_handle *h,
++			  struct net_device *ndev, const u8 *mac,
++			  u8 bss_idx, bool sta_mode);
++void zx279133_woe_vif_unbind(struct zx279133_woe_handle *h,
++			     struct net_device *ndev);
++int zx279133_woe_sta_add(struct zx279133_woe_handle *h, const u8 *peer_mac,
++			 u16 wcid, u8 bss_idx, const u32 *txwi_words,
++			 unsigned int nwords);
++void zx279133_woe_sta_del(struct zx279133_woe_handle *h, u16 wcid);
++int zx279133_woe_ba_start(struct zx279133_woe_handle *h, u16 wcid, u8 tid,
++			  u16 ssn, u16 buf_size);
++void zx279133_woe_ba_stop(struct zx279133_woe_handle *h, u16 wcid, u8 tid);
++void zx279133_woe_tx_update_consumer(struct zx279133_woe_handle *h);
++void zx279133_woe_tx_free_notify(struct zx279133_woe_handle *h, u16 token);
++void zx279133_woe_ser_pause(struct zx279133_woe_handle *h);
++int zx279133_woe_ser_resume(struct zx279133_woe_handle *h, u32 init_rx_head);
++int zx279133_woe_setup_tc(struct zx279133_woe_handle *h,
++			  struct net_device *ndev, enum tc_setup_type type,
++			  void *type_data);
++#else
++static inline int zx279133_woe_probe_check(void) { return 0; }
++
++static inline struct zx279133_woe_handle *
++zx279133_woe_attach(const struct zx279133_woe_attach_cfg *cfg)
++{
++	return NULL;
++}
++
++static inline void zx279133_woe_detach(struct zx279133_woe_handle *h) {}
++
++static inline int
++zx279133_woe_get_cpu_tx_ring(struct zx279133_woe_handle *h,
++			     void **desc_va, dma_addr_t *desc_dma,
++			     u32 *ndesc, void __iomem **kick_reg,
++			     void __iomem **rd_reg)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int
++zx279133_woe_rx_register_buf(struct zx279133_woe_handle *h,
++			     dma_addr_t dma, void *buf)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void zx279133_woe_rx_flush_bufs(struct zx279133_woe_handle *h) {}
++
++static inline int zx279133_woe_rx_start(struct zx279133_woe_handle *h,
++					u32 init_head)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int zx279133_woe_vif_bind(struct zx279133_woe_handle *h,
++					struct net_device *ndev, const u8 *mac,
++					u8 bss_idx, bool sta_mode)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void zx279133_woe_vif_unbind(struct zx279133_woe_handle *h,
++					   struct net_device *ndev) {}
++
++static inline int zx279133_woe_sta_add(struct zx279133_woe_handle *h,
++				       const u8 *peer_mac, u16 wcid,
++				       u8 bss_idx, const u32 *txwi_words,
++				       unsigned int nwords)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void zx279133_woe_sta_del(struct zx279133_woe_handle *h,
++					u16 wcid) {}
++
++static inline int zx279133_woe_ba_start(struct zx279133_woe_handle *h,
++					u16 wcid, u8 tid, u16 ssn,
++					u16 buf_size)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void zx279133_woe_ba_stop(struct zx279133_woe_handle *h,
++					u16 wcid, u8 tid) {}
++
++static inline void zx279133_woe_tx_update_consumer(struct zx279133_woe_handle *h) {}
++static inline void zx279133_woe_tx_free_notify(struct zx279133_woe_handle *h,
++					       u16 token) {}
++
++static inline void zx279133_woe_ser_pause(struct zx279133_woe_handle *h) {}
++
++static inline int zx279133_woe_ser_resume(struct zx279133_woe_handle *h,
++					  u32 init_rx_head)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int zx279133_woe_setup_tc(struct zx279133_woe_handle *h,
++					struct net_device *ndev,
++					enum tc_setup_type type,
++					void *type_data)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
++#endif /* __LINUX_SOC_ZTE_ZX279133_WOE_H */

@@ -1,0 +1,11 @@
+/build/
+/runtime-input/
+*.bin
+*.itb
+*.dtb
+*.img
+*.squashfs
+*.apk
+*.pem
+*.key
+__pycache__/

@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+#define F7615_DUAL_BOOT
+#include "zx279133-f7615uv3b-lan.dts"
+
+/ {
+	chosen {
+		bootargs = "console=ttyAMA0,115200n8 earlycon=zteuart,mmio,0x10d0d000 clk_ignore_unused root=/dev/mtdblock6 rootfstype=squashfs ro rootwait ubi.mtd=plugin_data panic=10";
+	};
+};
+
+/* Only the installed system attaches the existing plugin_ubifs volume. */
+&f7615_plugin_data {
+	/delete-property/ read-only;
+};

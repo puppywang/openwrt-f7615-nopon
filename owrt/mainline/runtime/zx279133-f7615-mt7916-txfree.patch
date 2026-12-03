@@ -1,0 +1,70 @@
+--- a/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/mac.c
+@@ -8,6 +8,29 @@
+ #include "../dma.h"
+ #include "mac.h"
+ #include "mcu.h"
++#include "external-txfree.h"
++
++static ATOMIC_NOTIFIER_HEAD(mt7915_external_free);
++
++int mt7915_external_txfree_register(struct notifier_block *nb)
++{
++	return atomic_notifier_chain_register(&mt7915_external_free, nb);
++}
++EXPORT_SYMBOL_GPL(mt7915_external_txfree_register);
++
++int mt7915_external_txfree_unregister(struct notifier_block *nb)
++{
++	return atomic_notifier_chain_unregister(&mt7915_external_free, nb);
++}
++EXPORT_SYMBOL_GPL(mt7915_external_txfree_unregister);
++
++static void mt7915_external_token_done(struct mt76_dev *mdev, u16 token)
++{
++	/* Native mt76 and WED keep their normal token release paths. Only
++	 * dispatch unclaimed IDs above the native allocator's range. */
++	if (token >= READ_ONCE(mdev->token_size))
++		atomic_notifier_call_chain(&mt7915_external_free, token, mdev);
++}
+ 
+ #define to_rssi(field, rcpi)	((FIELD_GET(field, rcpi) - 220) / 2)
+ 
+@@ -942,8 +965,10 @@
+ 			}
+ 			count++;
+ 			txwi = mt76_token_release(mdev, msdu, &wake);
+-			if (!txwi)
++			if (!txwi) {
++				mt7915_external_token_done(mdev, msdu);
+ 				continue;
++			}
+ 
+ 			mt76_connac2_txwi_free(mdev, txwi, sta, &free_list);
+ 		}
+@@ -974,8 +999,10 @@
+ 		u16 msdu = le16_to_cpu(info[i]);
+ 
+ 		txwi = mt76_token_release(mdev, msdu, &wake);
+-		if (!txwi)
++		if (!txwi) {
++			mt7915_external_token_done(mdev, msdu);
+ 			continue;
++		}
+ 
+ 		mt76_connac2_txwi_free(mdev, txwi, NULL, &free_list);
+ 	}
+--- /dev/null
++++ b/drivers/net/wireless/mediatek/mt76/mt7915/external-txfree.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: ISC */
++#ifndef __MT7915_EXTERNAL_TXFREE_H
++#define __MT7915_EXTERNAL_TXFREE_H
++
++#include <linux/notifier.h>
++
++/* Called from the RX completion path with the token as the event and its
++ * mt76_dev as data. A consumer must match both and must not sleep. */
++int mt7915_external_txfree_register(struct notifier_block *nb);
++int mt7915_external_txfree_unregister(struct notifier_block *nb);
++#endif

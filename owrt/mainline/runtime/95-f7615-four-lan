@@ -1,0 +1,51 @@
+#!/bin/sh
+# OpenWrt commits uci-defaults after a successful run. This also supports
+# staging the same migration on a RAM-booted kernel before network reload.
+(
+	# OpenWrt's config library uses nonzero predicates during normal loading.
+	set +e
+	[ "$(cat /tmp/sysinfo/board_name)" = zte,f7615uv3b ] || exit 0
+	[ "$(uci -q get network.lan.device)" = eth0 ] || exit 0
+	for dev in eth0 lan1 lan2 lan3; do
+		[ -d "/sys/class/net/$dev" ] || exit 1
+	done
+	# Keep explicit bridge, VLAN and multi-interface assignments intact.
+	uci -q get network.f7615_lan_bridge >/dev/null && exit 0
+	. /lib/functions.sh || exit 1
+	in_use=0
+	bridge_mac=
+	check_assignment() {
+		local section="$1" option value name port
+		config_get name "$section" name
+		if [ "$name" = eth0 ]; then config_get bridge_mac "$section" macaddr; fi
+		case "$name" in br-lan|eth0.*|lan[123].*) in_use=1;; esac
+		for option in ports device ifname; do
+			[ "$section.$option" = lan.device ] && continue
+			config_get value "$section" "$option"
+			[ "$section.$option:$value" = lan.ifname:eth0 ] && continue
+			for port in $value; do
+				case "$port" in
+					eth0|eth0.*|eth0:*|lan[123]|lan[123].*|lan[123]:*) in_use=1;;
+				esac
+			done
+		done
+		return 0
+	}
+	config_load network || exit 1
+	config_foreach check_assignment || exit 1
+	[ "$in_use" = 0 ] || exit 0
+	uci batch <<'UCI'
+set network.f7615_lan_bridge=device
+set network.f7615_lan_bridge.name='br-lan'
+set network.f7615_lan_bridge.type='bridge'
+set network.f7615_lan_bridge.bridge_empty='1'
+add_list network.f7615_lan_bridge.ports='eth0'
+add_list network.f7615_lan_bridge.ports='lan1'
+add_list network.f7615_lan_bridge.ports='lan2'
+add_list network.f7615_lan_bridge.ports='lan3'
+set network.lan.device='br-lan'
+UCI
+	rc=$?
+	[ "$rc" = 0 ] || exit "$rc"
+	if [ -n "$bridge_mac" ]; then uci set "network.f7615_lan_bridge.macaddr=$bridge_mac"; fi
+)

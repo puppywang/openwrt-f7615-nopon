@@ -1,0 +1,325 @@
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -3,7 +3,7 @@
+ obj-$(CONFIG_ZTE_ZX279133_ETH) += zx279133.o
+ zx279133-y := zx279133-main.o zx279133-tm.o zx279133-np.o zx279133-idm.o \
+ 	       zx279133-mac.o zx279133-netdev.o zx279133-offload.o \
+-	       zx279133-ptp.o
++	       zx279133-ptp.o zx279133-f7615-smac.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+ obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -640,6 +640,8 @@
+ 	struct device *dev;
+ 	struct net_device *ndev;
+ 	struct net_device *lan_ndev;
++	struct net_device __rcu *smacs[3];
++	bool smac_enabled;
+ 	/*
+ 	 * LAN ports switched to WAN-type in the PPU, one bit per transport VID
+ 	 * from ZX279133_LAN_TRANSPORT_VID_MIN; written under datapath_lock.
+@@ -902,6 +904,13 @@
+ int zx279133_xsk_rx_enqueue(struct zx279133_eth *eth, struct xdp_buff *xdp);
+ void zx279133_xdp_flush(struct zx279133_eth *eth);
+ void zx279133_xsk_tx(struct zx279133_eth *eth);
++int zx279133_smac_register(struct zx279133_eth *eth);
++int zx279133_port_datapath_get(struct zx279133_eth *eth, unsigned long user);
++void zx279133_port_datapath_put(struct zx279133_eth *eth, unsigned long user, struct net_device *ndev);
++netdev_tx_t zx279133_smac_xmit(struct sk_buff *skb, struct net_device *lower, struct net_device *ndev);
++void zx279133_smac_tx_state(struct zx279133_eth *eth, int queue, bool enable);
++void zx279133_smac_shutdown(struct zx279133_eth *eth);
++void zx279133_smac_parent_addr(struct zx279133_eth *eth, const u8 *old);
+ void zx279133_idm_rx_refill_work(struct work_struct *work);
+ int zx279133_idm_rx_poll(struct napi_struct *napi, int budget);
+ int zx279133_idm_lan_rx_poll(struct napi_struct *napi, int budget);
+--- a/drivers/net/ethernet/zte/zx279133-lan.h
++++ b/drivers/net/ethernet/zte/zx279133-lan.h
+@@ -25,6 +25,7 @@
+ struct zx279133_lan_netdev_priv {
+ 	struct zx279133_lan_service *service;
+ 	struct zx279133_netdev_stats stats;
++	u8 idm_port; /* Direct internal MAC, or zero for a switch conduit. */
+ };
+ 
+ struct zx279133_lan_service_ops {
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -714,6 +714,10 @@
+ 	eth->lan_service.ops = &zx279133_lan_service_ops;
+ 	platform_set_drvdata(pdev, &eth->lan_service);
+ 
++	ret = zx279133_smac_register(eth);
++	if (ret)
++		return dev_err_probe(dev, ret, "could not register internal copper ports\n");
++
+ 	ret = devm_of_platform_populate(dev);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -784,6 +784,18 @@
+ 				goto release_desc;
+ 			}
+ 
++			if (READ_ONCE(eth->smac_enabled)) {
++				unsigned int port = FIELD_GET(GENMASK(21, 16), word1);
++
++				if (port >= 2 && port <= 4) {
++					rx_ndev = rcu_dereference_bh(eth->smacs[port - 2]);
++					if (!rx_ndev || !netif_running(rx_ndev)) {
++						dev_kfree_skb_any(skb);
++						goto release_desc;
++					}
++				}
++			}
++
+ 			if (lan_dsa_active && lan_source && eth->lan_ndev) {
+ 				u16 transport_vid = zx279133_idm_rx_lan_vport(word1);
+ 				bool dsa_header = false;
+@@ -1248,8 +1260,13 @@
+ 				dma_unmap_single(eth->dev, slot->dma, slot->len,
+ 						 DMA_TO_DEVICE);
+ 			dev_sw_netstats_tx_add(ndev, 1, slot->len);
+-			bytes[owner] += slot->len;
+-			packets[owner]++;
++			if (owner && eth->port->direct) {
++				netdev_tx_completed_queue(netdev_get_tx_queue(ndev, queue), 1, slot->len);
++				dev_put(ndev);
++			} else {
++				bytes[owner] += slot->len;
++				packets[owner]++;
++			}
+ 			dev_consume_skb_any(slot->skb);
+ 		} else if (slot->xdpf) {
+ 			if (slot->dma_mapped)
+@@ -1291,6 +1308,8 @@
+ 		    netif_running(eth->lan_ndev) &&
+ 		    __netif_subqueue_stopped(eth->lan_ndev, queue))
+ 			netif_wake_subqueue(eth->lan_ndev, queue);
++		if (READ_ONCE(eth->smac_enabled))
++			zx279133_smac_tx_state(eth, queue, true);
+ 	}
+ 
+ 	return reclaimed;
+@@ -1526,8 +1545,13 @@
+ 				dma_unmap_single(eth->dev, owner.dma, owner.len,
+ 						 DMA_TO_DEVICE);
+ 			zx279133_stats_tx_dropped(eth, ndev);
+-			completed_packets[dev]++;
+-			completed_bytes[dev] += owner.len;
++			if (dev && eth->port->direct) {
++				netdev_tx_completed_queue(netdev_get_tx_queue(ndev, queue), 1, owner.len);
++				dev_put(ndev);
++			} else {
++				completed_packets[dev]++;
++				completed_bytes[dev] += owner.len;
++			}
+ 			dev_kfree_skb_any(owner.skb);
+ 		} else if (owner.xdpf) {
+ 			if (owner.dma_mapped)
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -113,6 +113,8 @@
+ 		netif_tx_disable(eth->ndev);
+ 	if (eth->lan_ndev && netif_running(eth->lan_ndev))
+ 		netif_tx_disable(eth->lan_ndev);
++	if (eth->smac_enabled)
++		zx279133_smac_tx_state(eth, -1, false);
+ 	cancel_delayed_work_sync(&eth->tx_reclaim_work);
+ 
+ 	return zx279133_idm_tx_drain(eth);
+@@ -136,6 +138,8 @@
+ 	    eth->lan_datapath_ready && eth->lan_ndev &&
+ 	    netif_running(eth->lan_ndev))
+ 		netif_tx_wake_all_queues(eth->lan_ndev);
++	if (eth->smac_enabled)
++		zx279133_smac_tx_state(eth, -1, true);
+ }
+ 
+ static void zx279133_shared_idm_release(struct zx279133_eth *eth,
+@@ -270,6 +274,8 @@
+ {
+ 	mutex_lock(&eth->datapath_lock);
+ 	if (eth->hardware_prepared) {
++		if (eth->smac_enabled)
++			zx279133_smac_shutdown(eth);
+ 		mutex_lock(&eth->xmac_lock);
+ 		zx279133_xmac_close(eth, ZX279133_XMAC0_BASE,
+ 				    ZX279133_XMAC_RX_CTRL);
+@@ -399,6 +405,12 @@
+ 	if (dma_mapping_error(eth->dev, dma))
+ 		goto drop;
+ 
++	if (ndev != hw_ndev && READ_ONCE(eth->smac_enabled)) {
++		const struct zx279133_lan_netdev_priv *port = netdev_priv(ndev);
++
++		tx_port = port->idm_port ?: tx_port;
++	}
++
+ 	spin_lock_bh(&eth->tx_lock);
+ 	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1))
+ 		zx279133_idm_tx_reclaim_queue_locked(eth, queue);
+@@ -437,6 +449,8 @@
+ 	desc->metadata[4] = cpu_to_le32(zx279133_tx_pon_control);
+ 	slot->skb = skb;
+ 	slot->ndev = ndev;
++	if (ndev != hw_ndev && eth->port->direct)
++		dev_hold(ndev);
+ 	slot->dma = dma;
+ 	slot->len = skb->len;
+ 	slot->dma_mapped = true;
+@@ -470,6 +484,12 @@
+ 	zx279133_stats_tx_dropped(eth, ndev);
+ 	dev_kfree_skb_any(skb);
+ 	return NETDEV_TX_OK;
++}
++
++netdev_tx_t zx279133_smac_xmit(struct sk_buff *skb, struct net_device *lower,
++			       struct net_device *ndev)
++{
++	return zx279133_start_xmit_common(skb, lower, ndev);
+ }
+ 
+ static netdev_tx_t zx279133_start_xmit(struct sk_buff *skb,
+@@ -960,6 +980,7 @@
+ {
+ 	struct zx279133_eth *eth = netdev_priv(ndev);
+ 	struct sockaddr *addr = p;
++	u8 old[ETH_ALEN];
+ 	int ret;
+ 
+ 	ret = eth_prepare_mac_addr_change(ndev, p);
+@@ -971,7 +992,10 @@
+ 		if (ret)
+ 			return ret;
+ 	}
++	ether_addr_copy(old, ndev->dev_addr);
+ 	eth_commit_mac_addr_change(ndev, p);
++	if (READ_ONCE(eth->smac_enabled))
++		zx279133_smac_parent_addr(eth, old);
+ 	return 0;
+ }
+ 
+@@ -1945,14 +1969,13 @@
+ 	return container_of(service, struct zx279133_eth, lan_service);
+ }
+ 
+-static int zx279133_lan_datapath_get(struct zx279133_lan_service *service)
+-{
+-	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++int zx279133_port_datapath_get(struct zx279133_eth *eth, unsigned long user)
++{
+ 	bool first_user;
+ 	int ret = 0;
+ 
+ 	mutex_lock(&eth->datapath_lock);
+-	if (eth->datapath_users & ZX279133_DATAPATH_USER_LAN) {
++	if (eth->datapath_users & user) {
+ 		ret = -EBUSY;
+ 		goto out_unlock;
+ 	}
+@@ -1972,7 +1995,7 @@
+ 			goto err_hardware_unprepare;
+ 		zx279133_shared_rx_start(eth);
+ 	}
+-	eth->datapath_users |= ZX279133_DATAPATH_USER_LAN;
++	eth->datapath_users |= user;
+ 	mutex_unlock(&eth->datapath_lock);
+ 
+ 	return 0;
+@@ -1986,6 +2009,11 @@
+ out_unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ 	return ret;
++}
++
++static int zx279133_lan_datapath_get(struct zx279133_lan_service *service)
++{
++	return zx279133_port_datapath_get(zx279133_lan_service_to_eth(service), ZX279133_DATAPATH_USER_LAN);
+ }
+ 
+ static void
+@@ -2036,35 +2064,41 @@
+ 	return ret;
+ }
+ 
+-static void zx279133_lan_datapath_put(struct zx279133_lan_service *service)
+-{
+-	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++void zx279133_port_datapath_put(struct zx279133_eth *eth, unsigned long user, struct net_device *ndev)
++{
+ 	bool last_user;
+ 	bool tx_quiesced;
+ 
+ 	mutex_lock(&eth->datapath_lock);
+-	if (!(eth->datapath_users & ZX279133_DATAPATH_USER_LAN))
++	if (!(eth->datapath_users & user))
+ 		goto out_unlock;
+-	last_user = eth->datapath_users == ZX279133_DATAPATH_USER_LAN;
++	last_user = eth->datapath_users == user;
+ 	if (last_user)
+ 		zx279133_shared_rx_stop(eth);
+ 	tx_quiesced = zx279133_shared_tx_pause(eth);
+-	eth->datapath_users &= ~ZX279133_DATAPATH_USER_LAN;
++	eth->datapath_users &= ~user;
+ 	if (last_user) {
+-		zx279133_shared_idm_release(eth, eth->lan_ndev, tx_quiesced);
++		zx279133_shared_idm_release(eth, ndev, tx_quiesced);
+ 		if (eth->xpcs_runtime_held) {
+ 			pm_runtime_put(eth->xpcs_mdiodev->bus->parent);
+ 			eth->xpcs_runtime_held = false;
+ 		}
+ 	} else {
+ 		if (!tx_quiesced)
+-			netdev_warn(eth->lan_ndev,
+-				    "shared TX did not quiesce while WAN remains active\n");
++			netdev_warn(ndev,
++				    "shared TX did not quiesce while another interface remains active\n");
+ 		zx279133_shared_tx_resume(eth);
+ 	}
+ 
+ out_unlock:
+ 	mutex_unlock(&eth->datapath_lock);
++}
++
++static void zx279133_lan_datapath_put(struct zx279133_lan_service *service)
++{
++	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
++
++	zx279133_port_datapath_put(eth, ZX279133_DATAPATH_USER_LAN, eth->lan_ndev);
+ }
+ 
+ static void
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1323,6 +1323,28 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (READ_ONCE(eth->smac_enabled)) {
++		unsigned int port;
++
++		/* Each direct copper MAC receives untagged Ethernet, just like UNI4.
++		 * Select the board's native parser and the CPU-facing LAN policy.
++		 */
++		for (port = 2; port <= 4; port++) {
++			ret = zx279133_spa_indirect_read(eth, port, 0, &reg);
++			if (ret)
++				return ret;
++			reg = (reg & ~GENMASK(23, 0)) | (538 << 1) | BIT(0);
++			ret = zx279133_spa_indirect_write(eth, port, 0, reg);
++			if (!ret)
++				ret = zx279133_proto_table_write(eth, port, zx279133_lan_proto_table);
++			if (!ret)
++				ret = zx279133_spa_indirect_write(eth, port, 19, 0x00042000);
++			if (!ret)
++				ret = zx279133_mf_eram_attr_set(eth, port, 0x00042000);
++			if (ret)
++				return ret;
++		}
++	}
+ 	return zx279133_lan_vport_bringup(eth);
+ }
+ 

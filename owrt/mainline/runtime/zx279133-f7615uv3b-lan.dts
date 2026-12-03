@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+#include "zx279133-f7615uv3b-lan-phy.dts"
+#include <dt-bindings/gpio/gpio.h>
+
+/ {
+	reserved-memory {
+		/delete-node/ buffer@98700000;
+		bbx@98700000 { reg = <0 0x98700000 0 0x100000>; no-map; };
+		idm_ram: buffer@98800000 { reg = <0 0x98800000 0 0x1800000>; no-map; };
+		hash_ram: buffer@9a000000 { reg = <0 0x9a000000 0 0x1000000>; no-map; };
+		buffer@9b000000 { reg = <0 0x9b000000 0 0x200000>; no-map; };
+		bmu_ram: buffer@9b200000 { reg = <0 0x9b200000 0 0x1c00000>; no-map; };
+		buffer@9ce00000 { reg = <0 0x9ce00000 0 0x3200000>; no-map; };
+	};
+};
+
+&mdio0 {
+	compatible = "zte,f7615uv3b-mdio", "zte,zx279133-mdio";
+
+	/* The three integrated copper PHYs share MDIO0 with the RTL8226B. */
+	f7615_gephy1: ethernet-phy@b {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0x0b>;
+	};
+
+	f7615_gephy2: ethernet-phy@c {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0x0c>;
+	};
+
+	f7615_gephy3: ethernet-phy@d {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0x0d>;
+	};
+};
+
+&f7615_lan_phy {
+	compatible = "ethernet-phy-ieee802.3-c45";
+	/* Factory board entry 49, PHY_RST: GPIO 16, active low. */
+	reset-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+	reset-assert-us = <50000>;
+	reset-deassert-us = <100000>;
+};
+
+&nppt {
+	compatible = "zte,f7615uv3b-nppt", "zte,zx279133-nppt";
+	memory-region = <&bmu_ram>, <&hash_ram>, <&idm_ram>;
+	memory-region-names = "bmu", "se-hash", "idm";
+	phys = <&uni_serdes>;
+	phy-names = "serdes";
+	pcs-handle = <&xpcs0>;
+	phy-handle = <&f7615_lan_phy>;
+	zte,internal-phys = <&f7615_gephy1 &f7615_gephy2 &f7615_gephy3>;
+	phy-mode = "2500base-x";
+	status = "okay";
+};

@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+#include "zx279133-f7615uv3b-runtime.dts"
+
+&pinctrl {
+	pcie0_pins: pcie0-pins {
+		function = "pcie0";
+		pins = "p4-2", "p4-3";
+	};
+	pcie1_pins: pcie1-pins {
+		function = "pcie1";
+		pins = "p4-4", "p4-5";
+	};
+};
+
+/ {
+	soc {
+		pcie_phy: phy@15204000 {
+			compatible = "zte,zx279133-pcie-phy";
+			reg = <0 0x15204000 0 0x1000>, <0 0x10e00040 0 0xc>,
+			      <0 0x152010cc 0 4>;
+			reg-names = "phy", "gates", "status";
+			resets = <&top_reset 6>;
+			#phy-cells = <0>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pcie0_pins &pcie1_pins>;
+		};
+
+		pcie@1f000000 {
+			compatible = "zte,zx279133-pcie";
+			device_type = "pci";
+			reg = <0 0x1f000000 0 0x400000>, <0 0x2f800000 0 0x800000>,
+			      <0 0x15201008 0 4>, <0 0x15201100 0 4>;
+			reg-names = "dbi", "config", "ltssm", "link";
+			linux,pci-domain = <0>;
+			bus-range = <0 255>;
+			num-lanes = <1>;
+			max-link-speed = <2>;
+			phys = <&pcie_phy>;
+			phy-names = "pcie";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			#interrupt-cells = <1>;
+			ranges = <0x02000000 0 0x20000000 0 0x20000000 0 0x0f000000>;
+			dma-ranges = <0x42000000 0 0x80000000 0 0x80000000 0 0x40000000>;
+			dma-coherent;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &gic 0 0 GIC_SPI 113 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 2 &gic 0 0 GIC_SPI 112 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 3 &gic 0 0 GIC_SPI 111 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 4 &gic 0 0 GIC_SPI 110 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		pcie@1f400000 {
+			compatible = "zte,zx279133-pcie";
+			device_type = "pci";
+			reg = <0 0x1f400000 0 0x400000>, <0 0x3f800000 0 0x800000>,
+			      <0 0x15203008 0 4>, <0 0x15203100 0 4>;
+			reg-names = "dbi", "config", "ltssm", "link";
+			linux,pci-domain = <1>;
+			bus-range = <0 255>;
+			num-lanes = <1>;
+			max-link-speed = <1>;
+			phys = <&pcie_phy>;
+			phy-names = "pcie";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			#interrupt-cells = <1>;
+			ranges = <0x02000000 0 0x30000000 0 0x30000000 0 0x0f000000>;
+			dma-ranges = <0x42000000 0 0x80000000 0 0x80000000 0 0x40000000>;
+			dma-coherent;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &gic 0 0 GIC_SPI 164 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 2 &gic 0 0 GIC_SPI 163 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 3 &gic 0 0 GIC_SPI 162 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 4 &gic 0 0 GIC_SPI 161 IRQ_TYPE_LEVEL_HIGH>;
+
+			pcie@0,0 {
+				device_type = "pci";
+				reg = <0 0 0 0 0>;
+				bus-range = <1 1>;
+				#address-cells = <3>;
+				#size-cells = <2>;
+				ranges;
+				wifi@0,0 {
+					reg = <0x10000 0 0 0 0>;
+					mediatek,eeprom-data = /incbin/("f7615-mt7916-eeprom.bin");
+				};
+			};
+		};
+	};
+};

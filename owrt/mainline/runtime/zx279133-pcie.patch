@@ -1,0 +1,72 @@
+--- a/drivers/pci/controller/dwc/Makefile
++++ b/drivers/pci/controller/dwc/Makefile
+@@ -2,6 +2,7 @@
+ obj-$(CONFIG_PCIE_DW) += pcie-designware.o
+ obj-$(CONFIG_PCIE_DW_DEBUGFS) += pcie-designware-debugfs.o
+ obj-$(CONFIG_PCIE_DW_HOST) += pcie-designware-host.o
++obj-$(CONFIG_PCIE_ZX279133) += pcie-zx279133.o
+ obj-$(CONFIG_PCIE_DW_EP) += pcie-designware-ep.o
+ obj-$(CONFIG_PCIE_DW_PLAT) += pcie-designware-plat.o
+ obj-$(CONFIG_PCIE_AMD_MDB) += pcie-amd-mdb.o
+--- a/drivers/pci/controller/dwc/Kconfig
++++ b/drivers/pci/controller/dwc/Kconfig
+@@ -21,6 +21,15 @@
+ 	select PCIE_DW
+ 	select IRQ_MSI_LIB
+ 	select PCI_HOST_COMMON
++
++config PCIE_ZX279133
++	bool "ZTE ZX279133 PCIe root ports"
++	depends on OF && ARM64 && PCI_MSI
++	select PCIE_DW_HOST
++	select GENERIC_PHY
++	select RESET_CONTROLLER
++	help
++	  Enable the two independent x1 ports and their shared PHY.
+ 
+ config PCIE_DW_EP
+ 	bool
+--- a/drivers/pinctrl/pinctrl-zx279133.c
++++ b/drivers/pinctrl/pinctrl-zx279133.c
+@@ -66,10 +66,15 @@
+ 	"p0-8", "p0-9", "p0-12", "p0-13",
+ };
+ 
++static const char * const zx279133_pcie0_groups[] = { "p4-2", "p4-3" };
++static const char * const zx279133_pcie1_groups[] = { "p4-4", "p4-5" };
++
+ enum zx279133_mux_function {
+ 	ZX279133_MUX_GPIO,
+ 	ZX279133_MUX_SPIFC,
+ 	ZX279133_MUX_PWM,
++	ZX279133_MUX_PCIE0,
++	ZX279133_MUX_PCIE1,
+ };
+ 
+ static const struct pinfunction zx279133_functions[] = {
+@@ -79,6 +84,10 @@
+ 			    ARRAY_SIZE(zx279133_spifc_groups)),
+ 	PINCTRL_PINFUNCTION("pwm", zx279133_pwm_groups,
+ 			    ARRAY_SIZE(zx279133_pwm_groups)),
++	PINCTRL_PINFUNCTION("pcie0", zx279133_pcie0_groups,
++			    ARRAY_SIZE(zx279133_pcie0_groups)),
++	PINCTRL_PINFUNCTION("pcie1", zx279133_pcie1_groups,
++			    ARRAY_SIZE(zx279133_pcie1_groups)),
+ };
+ 
+ static const struct zx279133_mux_range zx279133_mux_ranges[][6] = {
+@@ -221,6 +230,14 @@
+ 		if (group < 52 || group > 57)
+ 			return -EINVAL;
+ 		return zx279133_set_pin_mux(pctldev, group, 1);
++	case ZX279133_MUX_PCIE0:
++		if (group != 58 && group != 59)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_PCIE1:
++		if (group != 60 && group != 61)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
+ 	case ZX279133_MUX_PWM:
+ 		if (group == 8 || group == 9)
+ 			return zx279133_set_pin_mux(pctldev, group, 1);

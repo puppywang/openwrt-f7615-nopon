@@ -1,0 +1,55 @@
+diff --git a/drivers/net/mdio/mdio-zx279133.c b/drivers/net/mdio/mdio-zx279133.c
+index 1c81616c6..0858002f8 100644
+--- a/drivers/net/mdio/mdio-zx279133.c
++++ b/drivers/net/mdio/mdio-zx279133.c
+@@ -34,6 +34,7 @@
+ 
+ struct zx279133_mdio {
+ 	void __iomem *base;
++	bool f7615_c45;
+ };
+ 
+ static int zx279133_mdio_transfer(struct zx279133_mdio *priv, u32 control)
+@@ -41,6 +42,9 @@ static int zx279133_mdio_transfer(struct zx279133_mdio *priv, u32 control)
+ 	u32 status;
+ 	int ret;
+ 
++	/* The F7615 controller retains bit 12 during both C45 phases. */
++	if (priv->f7615_c45 && (control & ZX279133_MDIO_CONTROL_C45))
++		control |= ZX279133_MDIO_CONTROL_C22;
+ 	writel(0, priv->base + ZX279133_MDIO_STATUS);
+ 	writel(control | ZX279133_MDIO_CONTROL_START,
+ 	       priv->base + ZX279133_MDIO_CONTROL);
+@@ -122,6 +126,8 @@ static int zx279133_mdio_c45_address(struct zx279133_mdio *priv, u32 control,
+ 	if (regnum < 0 || regnum > 0xffff)
+ 		return -EINVAL;
+ 
++	if (priv->f7615_c45)
++		writel(0, priv->base + ZX279133_MDIO_C45_REG);
+ 	writel(regnum, priv->base + ZX279133_MDIO_C45_REG);
+ 
+ 	return zx279133_mdio_transfer(priv,
+@@ -164,11 +170,13 @@ static int zx279133_mdio_write_c45(struct mii_bus *bus, int addr, int devnum,
+ 	if (ret)
+ 		return ret;
+ 
++	if (priv->f7615_c45)
++		writel(value, priv->base + ZX279133_MDIO_WRITE_DATA);
+ 	ret = zx279133_mdio_c45_address(priv, control, regnum);
+ 	if (ret)
+ 		return ret;
+-
+-	writel(value, priv->base + ZX279133_MDIO_WRITE_DATA);
++	if (!priv->f7615_c45)
++		writel(value, priv->base + ZX279133_MDIO_WRITE_DATA);
+ 
+ 	control |= FIELD_PREP(ZX279133_MDIO_CONTROL_OP,
+ 			      ZX279133_MDIO_OP_WRITE);
+@@ -191,6 +199,7 @@ static int zx279133_mdio_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	priv = bus->priv;
++	priv->f7615_c45 = of_device_is_compatible(dev->of_node, "zte,f7615uv3b-mdio");
+ 	priv->base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(priv->base))
+ 		return PTR_ERR(priv->base);
