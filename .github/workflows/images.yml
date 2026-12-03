@@ -1,0 +1,78 @@
+name: Build F7615UV3b images
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            flex bison bc libssl-dev libelf-dev libncurses-dev gettext git curl file rsync unzip \
+            python3 fakeroot squashfs-tools device-tree-compiler u-boot-tools cpio zstd
+
+      - name: Build and verify the precompiled image kit
+        run: JOBS="$(nproc)" bash scripts/build.sh --image-kit
+
+      - name: Upload image kit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: f7615uv3b-image-kit
+          path: build-image-kit/dist/f7615uv3b-image-kit.tar.zst*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: f7615uv3b-image-kit
+          path: dist
+
+      - name: Publish or complete the tagged GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist
+          asset=f7615uv3b-image-kit.tar.zst
+          sha256sum -c "$asset.sha256"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' >existing-assets; then
+            for file in "$asset" "$asset.sha256"; do
+              if ! grep -Fxq "$file" existing-assets; then
+                gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"
+              fi
+            done
+          else
+            gh release create "$TAG" "$asset" "$asset.sha256" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "F7615UV3b $TAG" \
+              --notes 'Download the precompiled image kit and its SHA-256 file. Verify the download, then follow the README inside the kit to assemble RAM and NAND images locally with your F7615UV3b wireless calibration and matching OEM microcode. Start with the read-only RAM image.'
+          fi

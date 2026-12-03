@@ -3,6 +3,7 @@ set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
 base=${F7615_BUILD_ROOT:-$HOME/f7615-mainline}
 kernel=$base/linux-mainline-zte-zxslc-sr1010
+board_inputs=${F7615_BOARD_INPUTS:-$base/runtime-input}
 out=$base/f7615-runtime
 board_dts=$src/zx279133-f7615uv3b-runtime.dts
 export ARCH=arm64 LC_ALL=C
@@ -52,8 +53,9 @@ if [[ ${F7615_PCIE:-0} == 1 ]]; then
 	cp "$src/pcie-zx279133.c" "$port/drivers/pci/controller/dwc/"
 	kernel=$port
 	board_dts=$src/zx279133-f7615uv3b-pcie.dts
-	eeprom=$base/runtime-input/f7615-mt7916-eeprom.bin
-	python3 "$src/../../../scripts/extract-eeprom.py" "$eeprom"
+	if [[ ${F7615_IMAGE_KIT:-0} != 1 ]]; then
+		python3 "$src/../../../scripts/extract-eeprom.py" "$board_inputs/f7615-mt7916-eeprom.bin"
+	fi
 fi
 if [[ ${F7615_MDIO:-0} == 1 ]]; then
 	[[ ${F7615_PCIE:-0} == 1 ]]
@@ -169,8 +171,12 @@ if [[ ${F7615_NAND:-0} == 1 ]]; then
 		tar -xOzf "$archive" "./lib/firmware/mediatek/$file" >"$firmware/mediatek/$file"
 	done
 	cp "$inputs/signed-regdb/lib/firmware/"regulatory.db{,.p7s} "$firmware/"
-	cp "$inputs/f7615-mcode-mtk.bin" "$firmware/zte/zx279133/mcode_mtk.bin"
-	(cd "$firmware" && sha256sum -c "$src/early-firmware.sha256")
+	cp "$board_inputs/f7615-mcode-mtk.bin" "$firmware/zte/zx279133/mcode_mtk.bin"
+	if [[ ${F7615_IMAGE_KIT:-0} == 1 ]]; then
+		(cd "$firmware" && grep -v 'zte/zx279133/mcode_mtk.bin$' "$src/early-firmware.sha256" | sha256sum -c -)
+	else
+		(cd "$firmware" && sha256sum -c "$src/early-firmware.sha256")
+	fi
 	files=$(awk '{print $2}' "$src/early-firmware.sha256" | paste -sd ' ' -)
 	printf 'CONFIG_EXTRA_FIRMWARE="%s"\nCONFIG_EXTRA_FIRMWARE_DIR="%s"\n' "$files" "$firmware" >>requested.config
 fi
@@ -181,5 +187,5 @@ done <requested.config
 "${kmake[@]}" -j"${JOBS:-12}" Image modules
 cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -P -I "$kernel/include" \
 	-I "$kernel/arch/arm64/boot/dts/zte" "$board_dts" |
-	dtc -i "$base/runtime-input" -I dts -O dtb -o f7615.dtb
+	dtc -i "$board_inputs" -I dts -O dtb -o f7615.dtb
 gzip -nc -9 kbuild/arch/arm64/boot/Image >Image.gz

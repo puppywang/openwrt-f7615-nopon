@@ -1,4 +1,5 @@
 /build/
+/build-image-kit/
 /runtime-input/
 *.bin
 *.itb

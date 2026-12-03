@@ -1,6 +1,6 @@
 # OpenWrt for ZTE F7615UV3b without PON
 
-`openwrt-f7615-nopon` adapts OpenWrt 25.12.6 and Linux 6.18.38 to the ZTE ZXHN F7615UV3b with a ZX279133 SoC and MediaTek MT7916 Wi-Fi. The intended use is an OpenWrt Ethernet gateway with a 5 GHz Wi-Fi station uplink. The release contains source, build instructions and the RAM recovery procedure.
+`openwrt-f7615-nopon` adapts OpenWrt 25.12.6 and Linux 6.18.38 to the ZTE ZXHN F7615UV3b with a ZX279133 SoC and MediaTek MT7916 Wi-Fi. The intended use is an OpenWrt Ethernet gateway with a 5 GHz Wi-Fi station uplink. [Download the precompiled image kit](https://github.com/puppywang/openwrt-f7615-nopon/releases/latest) and [assemble images locally](docs/download.md).
 
 - Four Ethernet netdevs with one 2.5GbE PHY and three gigabit PHYs.
 - Open-source `mt76` and 5 GHz APClient operation under netifd and LuCI.
@@ -18,13 +18,13 @@ PON and FTTR optical operation are outside the scope of this port. The supported
 2. [Boot from RAM over UART and TFTP](docs/boot.md).
 3. Configure the station uplink and hardware flow offload as described in the boot guide.
 
-The build expects the owner's MT7916 calibration and a matching OEM NPU microcode file. The GitHub release carries source archives. See [source and licensing notes](NOTICE.md).
+Both the downloaded kit and the source build use the owner's MT7916 calibration and matching OEM NPU microcode. See [source and licensing notes](NOTICE.md).
 
 ## 中文
 
 这是中兴 F7615UV3b 的无 PON OpenWrt 移植。支持四个有线口、5 GHz 无线上联、Wi-Fi 与有线间的双向 IPv4 NAT 硬件转发，以及符合条件的普通 LAN 网桥硬件交换。
 
-先用自己的设备导出校准和匹配的 NPU 微码，按[构建文档](docs/build.md)生成镜像，再按[启动文档](docs/boot.md)做只读 RAM 验收。源码首发包含脚本、补丁、LuCI 页面及复验步骤。
+从 [Releases](https://github.com/puppywang/openwrt-f7615-nopon/releases/latest) 下载预编译套件，按[下载说明](docs/download.md)填入自己的设备数据后生成镜像，无需重新编译。首次使用按[启动文档](docs/boot.md)做只读 RAM 验收。
 
 ## Credits
 

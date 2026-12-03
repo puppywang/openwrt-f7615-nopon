@@ -14,8 +14,12 @@ archive=$target/openwrt-25.12.6-armsr-armv8-generic-rootfs.tar.gz
 regdb=$(find "$inputs/signed-regdb" -name regulatory.db -type f -print -quit)
 printf '%s  %s\n' \
 	2fb33ca0074db573e05ef7dd50bb45b63c0ff98b7e852e1105ebad536fae8e6b "$regdb" \
-	c941c08f51c93e46722293b85631604c3740d86c3de0c75f79aef50d2e919179 "$regdb.p7s" \
-	af2b2dc17ceb4e1abfbaf15a575d8bb37c15dc79598969cf9b9fd99b143ce3cf "$inputs/f7615-mcode-mtk.bin" | sha256sum -c -
+	c941c08f51c93e46722293b85631604c3740d86c3de0c75f79aef50d2e919179 "$regdb.p7s" | sha256sum -c -
+export F7615_IMAGE_KIT=${F7615_IMAGE_KIT:-0}
+if [[ $F7615_IMAGE_KIT != 1 ]]; then
+	printf '%s  %s\n' af2b2dc17ceb4e1abfbaf15a575d8bb37c15dc79598969cf9b9fd99b143ce3cf \
+		"$inputs/f7615-mcode-mtk.bin" | sha256sum -c -
+fi
 cd "$out"
 for option in MTD_BLOCK MTD_UBI UBIFS_FS OVERLAY_FS SQUASHFS SQUASHFS_XZ ZTE_ZX279133_ETH; do
 	grep -qx "CONFIG_${option}=y" kbuild/.config
@@ -47,7 +51,9 @@ fakeroot bash -e -u <<'ROOT'
 cd "$tmp/tree"
 tar --xattrs -xzf "$archive" --exclude='./lib/modules/6.12.*'
 sh "$src/fix-sta-psk.sh" usr/share/ucode/wifi/supplicant.uc
-install -D -m 0644 "$inputs/f7615-mcode-mtk.bin" lib/firmware/zte/zx279133/mcode_mtk.bin
+if [[ $F7615_IMAGE_KIT != 1 ]]; then
+	install -D -m 0644 "$inputs/f7615-mcode-mtk.bin" lib/firmware/zte/zx279133/mcode_mtk.bin
+fi
 install -m 0644 "$regdb" "$regdb.p7s" lib/firmware/
 install -m 0644 "$tmp/network" etc/config/network
 if [[ ${F7615_WOE_INTEGRATED:-0} == 1 ]]; then
@@ -81,19 +87,13 @@ awk -v wan="'wan'" -v wwan="'wwan'" '
 cat "$tmp/firewall" >etc/config/firewall
 mksquashfs . "$tmp/root.squashfs" -noappend -comp xz -b 256K -processors 4 -no-progress >/dev/null
 ROOT
-cp "$src/nand.its" "$tmp/kernel.its"
-ln -s "$out/Image.gz" "$tmp/Image.gz"
-ln -s "$out/f7615.dtb" "$tmp/f7615.dtb"
-mkimage -f "$tmp/kernel.its" "$tmp/kernel.itb" >/dev/null
 [[ $(stat -c %s "$tmp/root.squashfs") -le $((0x500000)) ]]
-[[ $(stat -c %s "$tmp/kernel.itb") -le $((0x3000000-0x2840000)) ]]
 parts=/soc/spi@10d0f000/flash@0/partitions
 mapfile -t part_order < <(fdtget -l "$out/f7615.dtb" "$parts")
 [[ ${part_order[6]} == partition@2140000 && ${part_order[10]} == partition@9700000 ]]
 rootpath=$parts/${part_order[6]}
 [[ $(fdtget -t x "$out/f7615.dtb" "$rootpath" reg) == '2140000 500000' ]]
 [[ $(fdtget "$out/f7615.dtb" "$rootpath" label) == openwrt-root ]]
-[[ $(fdtget -t s "$tmp/kernel.itb" /configurations default) == f7615-nand ]]
 [[ $(fdtget -t s "$out/f7615.dtb" /chosen bootargs) == *"root=/dev/mtdblock6 rootfstype=squashfs ro rootwait ubi.mtd=plugin_data"* ]]
 unsquashfs -cat "$tmp/root.squashfs" etc/config/network | cmp - "$tmp/network"
 if [[ ${F7615_GIGE_PORTS:-0} == 1 ]]; then
@@ -102,5 +102,6 @@ if [[ ${F7615_GIGE_PORTS:-0} == 1 ]]; then
 fi
 unsquashfs -cat "$tmp/root.squashfs" lib/preinit/79_f7615_nand_overlay | cmp - "$src/79_f7615_nand_overlay"
 mv "$tmp/root.squashfs" f7615-root.squashfs
-mv "$tmp/kernel.itb" f7615-kernel.itb
-sha256sum f7615-kernel.itb f7615-root.squashfs
+if [[ $F7615_IMAGE_KIT != 1 ]]; then
+	bash "$src/compose-kernel-fit.sh" "$out"
+fi

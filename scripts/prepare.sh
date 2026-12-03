@@ -8,13 +8,15 @@ inputs=$base/runtime-input
 mkdir -p "$inputs"
 input_eeprom=$inputs/f7615-mt7916-eeprom.bin
 input_mcode=$inputs/f7615-mcode-mtk.bin
-if [[ ! -s $input_eeprom || ! -s $input_mcode ]]; then
-	printf 'Provide the local EEPROM and OEM microcode described in docs/build.md under %s\n' "$inputs" >&2
-	exit 1
+if [[ ${F7615_IMAGE_KIT:-0} != 1 ]]; then
+	if [[ ! -s $input_eeprom || ! -s $input_mcode ]]; then
+		printf 'Provide the local EEPROM and OEM microcode described in docs/build.md under %s\n' "$inputs" >&2
+		exit 1
+	fi
+	python3 "$repo/scripts/extract-eeprom.py" "$input_eeprom"
+	printf '%s  %s\n' af2b2dc17ceb4e1abfbaf15a575d8bb37c15dc79598969cf9b9fd99b143ce3cf \
+		"$input_mcode" | sha256sum --check --status
 fi
-python3 "$repo/scripts/extract-eeprom.py" "$input_eeprom"
-printf '%s  %s\n' af2b2dc17ceb4e1abfbaf15a575d8bb37c15dc79598969cf9b9fd99b143ce3cf \
-	"$input_mcode" | sha256sum --check --status
 
 checkout() {
 	local directory=$1 remote=$2 commit=$3
