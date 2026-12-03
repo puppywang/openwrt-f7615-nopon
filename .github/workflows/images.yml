@@ -66,6 +66,16 @@ jobs:
           asset=f7615uv3b-image-kit.tar.zst
           sha256sum -c "$asset.sha256"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' >existing-assets; then
+            mkdir released
+            for file in "$asset" "$asset.sha256"; do
+              if grep -Fxq "$file" existing-assets; then
+                gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir released --pattern "$file"
+                if ! cmp -s "$file" "released/$file"; then
+                  printf 'Published asset differs from this build: %s\n' "$file" >&2
+                  exit 1
+                fi
+              fi
+            done
             for file in "$asset" "$asset.sha256"; do
               if ! grep -Fxq "$file" existing-assets; then
                 gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"
