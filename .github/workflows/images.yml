@@ -31,6 +31,11 @@ jobs:
             flex bison bc libssl-dev libelf-dev libncurses-dev gettext git curl file rsync unzip \
             python3 fakeroot squashfs-tools device-tree-compiler u-boot-tools cpio zstd
 
+      - name: Test A/B upgrade logic with synthetic data
+        run: |
+          python3 -B upgrade/test_host.py
+          node upgrade/test_view.js
+
       - name: Build and verify the precompiled image kit
         run: JOBS="$(nproc)" bash scripts/build.sh --image-kit
 

@@ -9,6 +9,7 @@ Copy the locally built `f7615-ram.itb` to the host's TFTP root. Interrupt U-Boot
 ```text
 setenv serverip 192.168.76.21
 setenv ipaddr 192.168.76.240
+setenv initrd_high 0x87000000
 setenv bootargs 'console=ttyAMA0,115200n8 earlycon=zteuart,mmio,0x10d0d000 clk_ignore_unused rdinit=/sbin/init panic=10'
 tftpboot 0x88000000 f7615-ram.itb
 crc32 0x88000000 ${filesize}
@@ -16,6 +17,8 @@ bootm 0x88000000#f7615-runtime
 ```
 
 Confirm the transfer length and compare the serial CRC32 with the same local file before running `bootm`. Some factory U-Boot versions have transfer size limits. A short transfer or bad CRC means leave the running boot slot in place and use a supported loader. A reboot restores the saved boot sequence after a RAM test.
+
+The temporary `initrd_high` limit keeps the RAM disk below the FIT and outside the 50 MiB no-map hardware buffer at 0x9ce00000. Check the relocation address and Linux reservation before testing traffic. The reference OEM loader placed the initrd inside this buffer without the limit.
 
 Run these checks on the serial console.
 
@@ -38,6 +41,6 @@ Enable both software flow offloading and hardware flow offloading in the firewal
 
 ## Persistent installation and rollback scope
 
-The kernel and SquashFS files are separate pieces for the verified F7615UV3b dual layout. The reference layout placed the OpenWrt root at offset `0x2140000` and the FIT at `0x2840000`, both **relative to the 48 MiB OEM kernel1 slot**. Use the RAM procedure above to validate a new unit.
+The kernel and SquashFS files are separate pieces for the verified F7615UV3b dual layout. On the reference unit the original OpenWrt root starts at `0x0a40000` and its FIT at `0x2840000`, both **relative to the 48 MiB OEM kernel1 slot**. The slot begins at absolute NAND address `0x1700000`, so the corresponding absolute addresses are `0x2140000` and `0x3f40000`. Verify the board-specific map before using any offsets. Use the RAM procedure above to validate a new unit.
 
 Before using a board-specific NAND installer, confirm the exact hardware revision and partitions, retain the full kernel1 slot and U-Boot environment backups, and verify the previous boot path over UART. The reference device's configured environment provided `run f25_previous` as a single-boot fallback. That command requires an existing, verified `f25_previous` definition. For the RAM trial above, a normal reset uses the unchanged saved environment.
