@@ -1,0 +1,18 @@
+{
+  "luci-f7615-upgrade": {
+    "description": "Check board-bound F7615 firmware and manage an A/B trial",
+    "read": {
+      "ubus": { "file": [ "exec" ] },
+      "file": { "/usr/sbin/f7615-upgrade status": [ "exec" ] }
+    },
+    "write": {
+      "ubus": { "file": [ "write", "exec", "remove" ] },
+      "file": {
+        "/tmp/f7615-upgrade.bin": [ "write", "remove" ],
+        "/usr/sbin/f7615-upgrade check": [ "exec" ],
+        "/usr/sbin/f7615-upgrade install": [ "exec" ],
+        "/usr/sbin/f7615-upgrade confirm": [ "exec" ]
+      }
+    }
+  }
+}

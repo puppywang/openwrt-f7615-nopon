@@ -1,0 +1,8 @@
+{
+  "admin/system/f7615-upgrade": {
+    "title": "F7615 Firmware",
+    "order": 68,
+    "action": { "type": "view", "path": "system/f7615-upgrade" },
+    "depends": { "acl": [ "luci-f7615-upgrade" ] }
+  }
+}

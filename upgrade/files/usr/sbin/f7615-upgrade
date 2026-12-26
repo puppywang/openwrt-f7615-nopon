@@ -1,0 +1,76 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# The only accepted input is a device-bound usign-signed ab1 package.
+set -eu
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+slots=/usr/libexec/f7615-slots
+key=/etc/f7615-upgrade.pub
+cal=/sys/firmware/devicetree/base/soc/pcie@1f400000/pcie@0,0/wifi@0,0/mediatek,eeprom-data
+upload=/tmp/f7615-upgrade.bin
+die() { echo "F7615: $*" >&2; exit 1; }
+state() {
+	[ -x "$slots" ] || { echo 'legacy check-only'; return; }
+	"$slots" status || echo 'unknown blocked'
+}
+[ "$(cat /tmp/sysinfo/board_name)" = 'zte,f7615uv3b' ] || die 'foreign board'
+case "$#:$1" in
+	1:status) state; exit 0 ;;
+	1:check|1:install) image=$upload ;;
+	2:check|2:install|2:test) image=$2 ;;
+	1:confirm) ;;
+	*) die 'expected status, check, test, install or confirm' ;;
+esac
+guard=/var/run/f7615-upgrade.lock
+mkdir "$guard" || die 'busy'
+trap 'rmdir "$guard"' EXIT
+case "$1" in
+	confirm)
+		case "$(state)" in 'A trial'|'B trial') ;; *) die 'not in trial' ;; esac
+		grep -q '^ubi[0-9]*:plugin_ubifs /overlay ubifs rw,' /proc/mounts || die 'persistent overlay missing'
+		ubus call network.interface.lan status | jsonfilter -e '@.up' | grep -qx true || die 'LAN not ready'
+		ubus call network.interface.wwan status | jsonfilter -e '@.up' | grep -qx true || die 'uplink not ready'
+		ubus call f7615.accel status | jsonfilter -e '@.woe.rx_active' | grep -qx 1 || die 'WOE not ready'
+		"$slots" confirm
+		sync
+		state
+		exit 0 ;;
+esac
+[ -f "$image" ] && [ ! -L "$image" ] || die 'regular local file required'
+[ -r "$key" ] && [ -r "$cal" ] || die 'missing trust key or EEPROM'
+tmp=$(mktemp -d /tmp/f76-upgrade.XXXXXX)
+cleanup() { rm -f "$tmp/body" "$tmp/sig" "$tmp/meta"; rmdir "$tmp" "$guard"; }
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+# Limit even a file that grows during upload. Verify the same private snapshot we flash.
+dd if="$image" of="$tmp/body" bs=65536 count=181 2>/dev/null || die 'snapshot failed'
+n=$(wc -c <"$tmp/body")
+[ "$n" -gt 11796480 ] && [ "$n" -lt 11862016 ] || die 'invalid size'
+fwtool -q -t -s "$tmp/sig" "$tmp/body" || die 'no signature'
+usign -V -q -m "$tmp/body" -x "$tmp/sig" -p "$key" || die 'bad signature'
+fwtool -q -t -i "$tmp/meta" "$tmp/body" || die 'missing metadata'
+[ "$(wc -c <"$tmp/body")" -eq 11796480 ] || die 'bad payload length'
+[ "$(jsonfilter -i "$tmp/meta" -e '@.profile')" = 'zte,f7615uv3b-ab1-25.12' ] || die 'wrong layout'
+hash=$(sha256sum "$cal")
+[ "$(jsonfilter -i "$tmp/meta" -e '@.eeprom')" = "${hash%% *}" ] || die 'wrong EEPROM'
+sum=$(sha256sum "$tmp/body")
+[ "$(jsonfilter -i "$tmp/meta" -e '@.payload')" = "${sum%% *}" ] || die 'payload mismatch'
+echo "verified ${sum%% *}"
+mode=$(state)
+echo "$mode"
+if [ "$1" = check ]; then
+	if [ "$image" = "$upload" ]; then printf '%s\n' "${sum%% *}" > /var/run/f7615-checked; fi
+	exit 0
+fi
+case "$mode" in 'A stable'|'B stable') ;; *) die 'A/B bootstrap required, trial pending or incompatible boot' ;; esac
+grep -q '^ubi[0-9]*:plugin_ubifs /overlay ubifs rw,' /proc/mounts || die 'persistent overlay missing'
+[ "$1" = install ] || exit 0
+# A web confirmation is bound to the exact bytes previously checked.
+if [ "$image" = "$upload" ]; then
+	[ -f /var/run/f7615-checked ] && [ "$(cat /var/run/f7615-checked)" = "${sum%% *}" ] || die 'check the uploaded image first'
+fi
+"$slots" stage "$tmp/body"
+sync
+echo 'readback verified, one-shot trial armed'
+logger -t f7615-upgrade 'Inactive system verified. Pending one-shot trial.'
+/sbin/reboot

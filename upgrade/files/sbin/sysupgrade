@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Only the locally signed A/B format is supported. Never fall through to generic flashing.
+case "$#:$1" in
+	2:-T|2:--test) exec /usr/sbin/f7615-upgrade test "$2" ;;
+	1:/*) exec /usr/sbin/f7615-upgrade install "$1" ;;
+	*) echo 'Usage: sysupgrade [-T] /absolute/path/to/signed-ab1.bin (existing configuration retained)' >&2; exit 1 ;;
+esac

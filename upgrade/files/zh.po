@@ -1,0 +1,59 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\nLanguage: zh_Hans\n"
+
+msgid "F7615 Firmware"
+msgstr "F7615 固件升级"
+
+msgid "This boot layout supports package verification only. Flashing is disabled."
+msgstr "当前启动布局仅支持校验升级包，写入功能已禁用。"
+
+msgid "Only the inactive slot will be replaced. Configuration is shared between slots."
+msgstr "仅更新备用槽。两个系统共享配置，建议升级前先备份。"
+
+msgid "A trial is scheduled for the next boot."
+msgstr "下次开机将试运行新系统。"
+
+msgid "Check connectivity and confirm within five minutes of boot. Otherwise the router will restart with the previous system."
+msgstr "请检查联网状态，并在启动后五分钟内确认，否则将重启并返回上一系统。"
+
+msgid "Confirmed. Reboot normally before the next upgrade."
+msgstr "已确认。下次升级前请先正常重启一次。"
+
+msgid "Upload and verify"
+msgstr "上传并校验"
+
+msgid "Signature and device match"
+msgstr "签名、设备校准数据和镜像摘要均匹配"
+
+msgid "Start a one-time trial?"
+msgstr "试运行新系统？"
+
+msgid "The inactive slot will be erased. Reconnect after reboot and confirm within five minutes."
+msgstr "将擦写备用槽。重启后请重新登录，在五分钟内确认。"
+
+msgid "Write and restart"
+msgstr "写入并重启"
+
+msgid "Writing firmware"
+msgstr "正在写入固件"
+
+msgid "Do not interrupt power."
+msgstr "请勿断电。"
+
+msgid "Running slot %s"
+msgstr "当前运行槽 %s"
+
+msgid "Current boot layout"
+msgstr "当前启动布局"
+
+msgid "Unexpected partition or boot state. Flashing is blocked."
+msgstr "分区或启动状态异常，已禁止写入。"
+
+msgid "Use the signed F7615UV3b .bin package built with this unit’s EEPROM."
+msgstr "请选择用本机 EEPROM 生成并签名的 F7615UV3b .bin 升级包。"
+
+msgid "Confirm this system"
+msgstr "确认使用此系统"
+
+msgid "Firmware check failed"
+msgstr "固件校验失败"
