@@ -254,7 +254,7 @@ index 222cf626ab08b5295e604e32fc45747061302996..fa656d166ae135acdff257440da11cc0
  					     type_data);
  }
 diff --git a/drivers/net/ethernet/zte/zx279133-np.c b/drivers/net/ethernet/zte/zx279133-np.c
-index 977ea632908974f46c0065432ad16d9c2a3f2dee..64e906aab610096636dfe1ab2b1bb188ee49ee92 100644
+index 977ea632908974f46c0065432ad16d9c2a3f2dee..54bdafdef17ec53c02d6dcb1918749052a37c2f1 100644
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
 @@ -433,6 +433,7 @@ static int zx279133_smmu0_write(struct zx279133_eth *eth, u32 addr_ind,
@@ -455,10 +455,43 @@ index 977ea632908974f46c0065432ad16d9c2a3f2dee..64e906aab610096636dfe1ab2b1bb188
  			ret = zx279133_spa_indirect_write(eth, port, 0, reg);
  			if (!ret)
  				ret = zx279133_proto_table_write(eth, port, zx279133_lan_proto_table);
-@@ -2020,6 +2095,39 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
+@@ -2020,6 +2095,84 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
  	return 0;
  }
  
++/* PC 538 is a full parser, not a CPU trap: it can hit SDT14 at PC 631.
++ * Copy its straight-line prologue from the CRC-checked board firmware.
++ * Force the existing exception predicate at PC 555, then resume the
++ * native ingress checks at 565. PC 610 now takes the CPU path (1474)
++ * before either of the L3 forwarding lookups. No firmware word is edited.
++ */
++#define F7615_CONTROL_PC 6176
++#define F7615_CONTROL_END 6204
++static int f7615_tcp_control_program(struct zx279133_eth *eth,
++				     const struct firmware *fw)
++{
++	u64 words[4];
++	unsigned int i, j;
++	int ret;
++
++	for (i = 0; i < 28; i += 4) {
++		for (j = 0; j < 4; j++) {
++			unsigned int pc = 538 + i + j;
++
++			if (pc == 555)
++				words[j] = 0x0102aa0002000520ULL; /* movi r10[21], 1 */
++			else if (pc == 565)
++				words[j] = 0x01080c1e011a8520ULL; /* 6203 br 565 */
++			else
++				words[j] = get_unaligned_be64(fw->data + 16 + pc * 8);
++		}
++		ret = zx279133_ppu_hash_write(eth, F7615_CONTROL_PC + i, words);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
 +/* Physical UNI ports use the original PC 538 CPU framing on misses.
 + * PC 10 expects the routed-LAN parser context. Admit only untagged,
 + * unfragmented IPv4 TCP/UDP tuples already installed in SDT14 by Linux.
@@ -481,7 +514,7 @@ index 977ea632908974f46c0065432ad16d9c2a3f2dee..64e906aab610096636dfe1ab2b1bb188
 +	0x0700c000082a0520ULL, /* ld r3[7:0], h1+21 */
 +	0x07010000082e0520ULL, /* ld r4[7:0], h1+23 */
 +	0x0290101800034407ULL, /* b.ne r3[7:0], 0, #538 */
-+	0x0290c020000220c7ULL, /* b.eq r4[7:0], 6, build_key */
++	0x0290c020000300c7ULL, /* 6159 b.eq r4[7:0], 6, #6168 (TCP) */
 +	0x0290102000034627ULL, /* b.ne r4[7:0], 17, #538 */
 +	0x0150d00000000522ULL, /* kmovi key[13..15], 0 */
 +	0x07500000082e0520ULL, /* kld key[0..0], h1+23 */
@@ -490,12 +523,24 @@ index 977ea632908974f46c0065432ad16d9c2a3f2dee..64e906aab610096636dfe1ab2b1bb188
 +	0x00180001c0800004ULL, /* lkup.hash s1, #14 */
 +	0x01080c0b810d4be0ULL, /* [r36.31] br #538 */
 +	0x01080c0c00050520ULL, /* br #10 */
++	/* Keep TCP control packets on the native CPU path, including RST
++	 * after a hardware hit. The checks above guarantee untagged IPv4
++	 * with IHL 5, so the flags byte is at Ethernet offset 14+20+13.
++	 */
++	0x0700c000085e0520ULL, /* 6168 ld r3[7:0], h1+47 */
++	0x0000000000000000ULL, /* 6169 load delay */
++	0x0290c01800040402ULL, /* 6170 b.ne r3[2:0], 0, #6176 (RST/SYN/FIN) */
++	0x0700c000082a0520ULL, /* 6171 restore r3 from checked zero at h1+21 */
++	0x0000000000000000ULL, /* 6172 load delay */
++	0x01080c0f0c088520ULL, /* 6173 br #6161 (build key) */
++	0x0000000000000000ULL, /* 6174 pad to instruction block */
++	0x0000000000000000ULL, /* 6175 pad to instruction block */
 +};
 +
  static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
  {
  	const struct firmware *fw;
-@@ -2091,6 +2199,20 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+@@ -2091,6 +2244,25 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
  		p += 32;
  	}
  
@@ -505,6 +550,11 @@ index 977ea632908974f46c0065432ad16d9c2a3f2dee..64e906aab610096636dfe1ab2b1bb188
 +			ret = -EINVAL;
 +			goto out_gate;
 +		}
++		BUILD_BUG_ON(ARRAY_SIZE(f7615_direct_dispatch) % 4);
++		BUILD_BUG_ON(F7615_DIRECT_PC + ARRAY_SIZE(f7615_direct_dispatch) != F7615_CONTROL_PC);
++		ret = f7615_tcp_control_program(eth, fw);
++		if (ret)
++			goto out_gate;
 +		for (i = 0; i < ARRAY_SIZE(f7615_direct_dispatch); i += 4) {
 +			ret = zx279133_ppu_hash_write(eth, F7615_DIRECT_PC + i,
 +						      f7615_direct_dispatch + i);

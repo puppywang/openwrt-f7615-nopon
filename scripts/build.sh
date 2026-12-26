@@ -28,6 +28,7 @@ else
 	export F7615_BOARD_INPUTS=$F7615_BUILD_ROOT/runtime-input
 fi
 
+python3 -B "$repo/scripts/test_tcp_control.py"
 bash "$repo/scripts/prepare.sh"
 bash "$repo/owrt/mainline/runtime/build-kernel.sh"
 bash "$repo/owrt/mainline/runtime/compose-nand.sh"

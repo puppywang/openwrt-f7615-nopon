@@ -56,6 +56,9 @@ if [[ $F7615_IMAGE_KIT != 1 ]]; then
 fi
 install -m 0644 "$regdb" "$regdb.p7s" lib/firmware/
 install -m 0644 "$tmp/network" etc/config/network
+# The 64-bit kernel otherwise derives a 3072-entry limit on this board.
+# OpenWrt reads /etc/sysctl.conf last, preserving user overrides.
+printf '%s\n' 'net.netfilter.nf_conntrack_max=16384' | install -m 0644 /dev/stdin etc/sysctl.d/90-f7615-conntrack.conf
 if [[ ${F7615_WOE_INTEGRATED:-0} == 1 ]]; then
 	accel="$src/luci-f7615-accel"
 	cp -R "$accel/usr" "$accel/www" .
@@ -96,6 +99,12 @@ rootpath=$parts/${part_order[6]}
 [[ $(fdtget "$out/f7615.dtb" "$rootpath" label) == openwrt-root ]]
 [[ $(fdtget -t s "$out/f7615.dtb" /chosen bootargs) == *"root=/dev/mtdblock6 rootfstype=squashfs ro rootwait ubi.mtd=plugin_data"* ]]
 unsquashfs -cat "$tmp/root.squashfs" etc/config/network | cmp - "$tmp/network"
+unsquashfs -cat "$tmp/root.squashfs" etc/sysctl.d/90-f7615-conntrack.conf | grep -Fx 'net.netfilter.nf_conntrack_max=16384'
+if [[ ${F7615_WOE_INTEGRATED:-0} == 1 ]]; then
+	release=$(cat kbuild/include/config/kernel.release)
+	unsquashfs -cat "$tmp/root.squashfs" "lib/modules/$release/nf_conntrack_netlink.ko" | cmp - kbuild/net/netfilter/nf_conntrack_netlink.ko
+	unsquashfs -cat "$tmp/root.squashfs" etc/modules.d/25-f7615-conntrack-netlink | grep -Fx nf_conntrack_netlink
+fi
 if [[ ${F7615_GIGE_PORTS:-0} == 1 ]]; then
 	unsquashfs -cat "$tmp/root.squashfs" etc/board.d/04-f7615-lan-ports | cmp - "$src/04-f7615-lan-ports"
 	unsquashfs -cat "$tmp/root.squashfs" etc/uci-defaults/95-f7615-four-lan | cmp - "$src/95-f7615-four-lan"
